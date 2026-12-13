@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gphotos-immich-prune"
+version = "0.1.0"
+description = "Trash Google Photos items that Immich provably already has, with a read-only dry run."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[project.scripts]
+gphotos-immich-prune = "gphotos_immich_prune.cli:main"
+
+[tool.setuptools]
+packages = ["gphotos_immich_prune"]

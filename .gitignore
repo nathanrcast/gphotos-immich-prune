@@ -1,0 +1,16 @@
+CLAUDE.local.md
+.cache/
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+
+# run outputs
+report.csv
+sample.csv
+summary.txt
+plan.json
+probe.json
+trash-log.json
+google-inventory*.json

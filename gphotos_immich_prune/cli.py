@@ -1,0 +1,128 @@
+import argparse
+import json
+import os
+import sys
+from datetime import datetime, timezone
+
+from . import immich, match, report, store
+
+DEFAULT_DB = os.path.join(".cache", "prune.db")
+
+
+def _open(path):
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    return store.connect(path)
+
+
+def _parse_date(text, end=False):
+    dt = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    ms = int(dt.timestamp() * 1000)
+    return ms + 86_400_000 if end else ms
+
+
+def _load_inventories(paths):
+    records, accounts, seen = [], set(), set()
+    for p in paths:
+        with open(p) as fh:
+            inv = json.load(fh)
+        if inv.get("account"):
+            accounts.add(inv["account"])
+        for r in inv.get("records", []):
+            if r.get("mediaKey") not in seen:
+                seen.add(r.get("mediaKey"))
+                records.append(r)
+    if len(accounts) > 1:
+        raise SystemExit("inventories are from different Google accounts; match them separately")
+    return records, (accounts.pop() if accounts else None)
+
+
+def cmd_index(args):
+    db = _open(args.db)
+    n = immich.refresh_index(db)
+    print(f"Immich index: {n} assets in {args.db}")
+
+
+def cmd_match(args):
+    db = _open(args.db)
+    if args.refresh_index or store.immich_count(db) == 0:
+        immich.refresh_index(db)
+    records, account = _load_inventories(args.inventory)
+    scope = {}
+    if args.year:
+        records = [r for r in records if match.year_of(r) == args.year]
+        scope = {"year": args.year}
+    elif args.date_from or args.date_to:
+        lo = _parse_date(args.date_from) if args.date_from else None
+        hi = _parse_date(args.date_to, end=True) if args.date_to else None
+        records = [r for r in records if r.get("timestamp") is not None
+                   and (lo is None or r["timestamp"] >= lo) and (hi is None or r["timestamp"] < hi)]
+        scope = {"from": args.date_from, "to": args.date_to}
+    if not records:
+        raise SystemExit("no inventory records in scope")
+    opts = match.Options(
+        date_tolerance_ms=match.parse_tolerance(args.date_tolerance) if args.date_tolerance else 0,
+        exact_checksum=args.exact_checksum, only_quota=args.only_quota,
+    )
+    decisions = match.decide(db, records, opts)
+    db.execute("DELETE FROM decisions")
+    for d in decisions:
+        db.execute("INSERT OR REPLACE INTO decisions VALUES (?,?,?)", (d.media_key, d.year, json.dumps(d.as_dict())))
+    db.commit()
+    os.makedirs(args.out, exist_ok=True)
+    header = f"Immich assets: {store.immich_count(db)}  Google items: {len(records)}  (dry run: nothing was changed)\n"
+    print(report.write_outputs(decisions, args.out, header))
+    path = report.write_plan(decisions, records, account, scope, args.out)
+    print(f"plan: {path}  (load it in the userscript to trash; review report.csv and sample.csv first)")
+
+
+def cmd_report(args):
+    db = _open(args.db)
+    rows = db.execute("SELECT data FROM decisions").fetchall()
+    if not rows:
+        raise SystemExit("no stored decisions; run `match` first")
+    decisions = [match.Decision(**json.loads(r[0])) for r in rows]
+    if args.year:
+        decisions = [d for d in decisions if d.year == args.year]
+    print(report.write_outputs(decisions, args.out))
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="gphotos-immich-prune",
+                                description="Match a Google Photos inventory against Immich; write a dry-run report and trash plan.")
+    p.add_argument("--db", default=DEFAULT_DB, help="sqlite cache (default %(default)s)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("index", help="page all Immich assets into the cache (needs IMMICH_URL, IMMICH_API_KEY)")
+    s.set_defaults(fn=cmd_index)
+
+    s = sub.add_parser("match", help="dry run: decide per item, write report.csv, summary.txt, sample.csv, plan.json")
+    s.add_argument("inventory", nargs="+", help="google-inventory JSON file(s) from the userscript")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--year", type=int, help="only items whose local capture year is this")
+    g.add_argument("--from", dest="date_from", help="YYYY-MM-DD (inclusive)")
+    s.add_argument("--to", dest="date_to", help="YYYY-MM-DD (inclusive); with --from")
+    s.add_argument("--date-tolerance", help="opt in: also trash same name+dimensions within this date gap (e.g. 1d)")
+    s.add_argument("--exact-checksum", action="store_true",
+                   help="enable the dedupKey==SHA-1 tier (only after the probe confirmed it)")
+    s.add_argument("--only-quota", action="store_true", help="plan only items that free Google quota")
+    s.add_argument("--refresh-index", action="store_true", help="re-page Immich before matching")
+    s.add_argument("--out", default=".", help="output directory (default: current)")
+    s.set_defaults(fn=cmd_match)
+
+    s = sub.add_parser("report", help="re-render summary/report/sample from the last match")
+    s.add_argument("--year", type=int)
+    s.add_argument("--out", default=".")
+    s.set_defaults(fn=cmd_report)
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        args.fn(args)
+    except (immich.ImmichError, ValueError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 0

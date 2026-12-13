@@ -1,0 +1,161 @@
+import base64
+import hashlib
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from gphotos_immich_prune import match, store  # noqa: E402
+
+T = 1_600_000_000_000  # ms, 2020-09-13T12:26:40Z
+ISO = "2020-09-13T12:26:40.000Z"
+
+
+def rec(**kw):
+    r = dict(mediaKey="m1", dedupKey="d1", timestamp=T, tzOffset=0, width=4000, height=3000,
+             duration=None, fileName="IMG_0001.JPG", size=3_000_000, takesUpSpace=True,
+             isOwned=True, isLivePhoto=False, isOriginalQuality=True, inSharedAlbum=False)
+    r.update(kw)
+    return r
+
+
+def asset(**kw):
+    a = {"id": "a1", "originalFileName": "IMG_0001.JPG", "checksum": "AAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+         "localDateTime": ISO, "fileCreatedAt": ISO, "isTrashed": False, "isOffline": False,
+         "livePhotoVideoId": None, "type": "IMAGE", "duration": "0:00:00.00000",
+         "exifInfo": {"exifImageWidth": 4000, "exifImageHeight": 3000, "fileSizeInByte": 3_000_000}}
+    exif = kw.pop("exif", None)
+    a.update(kw)
+    if exif:
+        a["exifInfo"] = {**a["exifInfo"], **exif}
+    return a
+
+
+def run(records, assets, **opts):
+    db = store.connect()
+    for a in assets:
+        store.add_asset(db, a)
+    return match.decide(db, records, match.Options(**opts))
+
+
+def one(r, assets, **opts):
+    return run([r], assets, **opts)[0]
+
+
+class KeepRules(unittest.TestCase):
+    def test_shared_album_keep(self):
+        d = one(rec(inSharedAlbum=True), [asset()])
+        self.assertEqual((d.decision, d.reason), ("keep", "shared_album"))
+
+    def test_not_owned_keep(self):
+        d = one(rec(isOwned=False), [asset()])
+        self.assertEqual((d.decision, d.reason), ("keep", "not_owned"))
+
+    def test_unknown_album_info_keep(self):
+        d = one(rec(inSharedAlbum=None), [asset()])
+        self.assertEqual((d.decision, d.reason), ("keep", "unknown_album_info"))
+
+
+class Matching(unittest.TestCase):
+    def test_metadata_match_trash(self):
+        d = one(rec(), [asset()])
+        self.assertEqual((d.decision, d.tier, d.immich_id), ("trash", "metadata", "a1"))
+
+    def test_filename_case_and_copy_suffix(self):
+        d = one(rec(fileName="img_0001 (1).jpg"), [asset()])
+        self.assertEqual(d.decision, "trash")
+
+    def test_repeated_name_across_years_not_cross_matched(self):
+        later = "2021-09-13T12:26:40.000Z"
+        a_old = asset(id="old")
+        a_new = asset(id="new", localDateTime=later, fileCreatedAt=later)
+        r_old = rec(mediaKey="g_old")
+        r_new = rec(mediaKey="g_new", timestamp=T + 365 * 86_400_000)
+        r_orphan = rec(mediaKey="g_orphan", timestamp=T + 3 * 365 * 86_400_000)
+        out = {d.media_key: d for d in run([r_old, r_new, r_orphan], [a_old, a_new])}
+        self.assertEqual(out["g_old"].immich_id, "old")
+        self.assertEqual(out["g_new"].immich_id, "new")
+        self.assertEqual((out["g_orphan"].decision, out["g_orphan"].reason), ("keep", "unmatched"))
+
+    def test_rotated_dims_match(self):
+        d = one(rec(width=3000, height=4000), [asset()])
+        self.assertEqual(d.decision, "trash")
+
+    def test_wall_clock_with_timezone(self):
+        # Google UTC ts + tz offset equals Immich local wall clock.
+        d = one(rec(timestamp=T - 5 * 3_600_000, tzOffset=-5 * 3_600_000 * -1), [asset()])
+        self.assertEqual(d.decision, "trash")
+
+    def test_trashed_immich_asset_ignored(self):
+        d = one(rec(), [asset(isTrashed=True)])
+        self.assertEqual(d.reason, "unmatched")
+
+    def test_degraded_immich_copy_keep(self):
+        d = one(rec(), [asset(exif={"exifImageWidth": 2000, "exifImageHeight": 1500})])
+        self.assertEqual((d.decision, d.reason), ("keep", "degraded"))
+        d = one(rec(), [asset(exif={"fileSizeInByte": 1_000_000})])
+        self.assertEqual((d.decision, d.reason), ("keep", "degraded"))
+
+    def test_live_photo_without_video_keep(self):
+        r = rec(isLivePhoto=True)
+        d = one(r, [asset()])
+        self.assertEqual((d.decision, d.reason), ("keep", "live_photo_no_video"))
+        d = one(r, [asset(livePhotoVideoId="v1")])
+        self.assertEqual(d.decision, "trash")
+
+    def test_video_duration_mismatch_keep(self):
+        r = rec(fileName="MOV_1.MP4", duration=10_000, size=50_000_000)
+        base = dict(originalFileName="MOV_1.MP4", type="VIDEO")
+        d = one(r, [asset(duration="0:00:10.400", **base)])
+        self.assertEqual(d.decision, "trash")
+        d = one(r, [asset(duration="0:00:14.000", **base)])
+        self.assertEqual((d.decision, d.reason), ("keep", "duration_mismatch"))
+
+    def test_many_to_one_keep(self):
+        r1 = rec(mediaKey="g1")
+        r2 = rec(mediaKey="g2", fileName="IMG_0001 (1).JPG")
+        out = run([r1, r2], [asset()])
+        self.assertEqual([(d.decision, d.reason) for d in out], [("keep", "many_to_one")] * 2)
+
+    def test_exact_checksum_only_with_flag(self):
+        digest = hashlib.sha1(b"x").digest()
+        key = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+        a = asset(originalFileName="other.jpg", checksum=base64.b64encode(digest).decode())
+        r = rec(dedupKey=key)
+        self.assertEqual(one(r, [a]).reason, "unmatched")
+        d = one(r, [a], exact_checksum=True)
+        self.assertEqual((d.decision, d.tier), ("trash", "exact"))
+
+
+class NearMissAndQuota(unittest.TestCase):
+    NEAR = "2020-09-13T20:00:00.000Z"
+
+    def test_near_miss_reported_not_trashed(self):
+        d = one(rec(), [asset(localDateTime=self.NEAR, fileCreatedAt=self.NEAR)])
+        self.assertEqual((d.decision, d.reason), ("keep", "near_miss"))
+
+    def test_near_miss_trashed_with_tolerance(self):
+        d = one(rec(), [asset(localDateTime=self.NEAR, fileCreatedAt=self.NEAR)],
+                date_tolerance_ms=match.parse_tolerance("1d"))
+        self.assertEqual((d.decision, d.tier), ("trash", "metadata_tolerance"))
+
+    def test_near_miss_needs_same_dims(self):
+        d = one(rec(), [asset(localDateTime=self.NEAR, fileCreatedAt=self.NEAR,
+                              exif={"exifImageWidth": 100, "exifImageHeight": 100})],
+                date_tolerance_ms=match.parse_tolerance("1d"))
+        self.assertEqual(d.reason, "unmatched")
+
+    def test_only_quota(self):
+        free = rec(mediaKey="free", takesUpSpace=False)
+        paid = rec(mediaKey="paid", takesUpSpace=True, fileName="IMG_0002.JPG")
+        out = {d.media_key: d for d in run([free, paid], [asset(), asset(id="a2", originalFileName="IMG_0002.JPG")],
+                                           only_quota=True)}
+        self.assertEqual(out["paid"].decision, "trash")
+        self.assertEqual((out["free"].decision, out["free"].reason), ("keep", "only_quota_free"))
+        out = {d.media_key: d for d in run([free], [asset()])}
+        self.assertEqual(out["free"].decision, "trash")
+
+
+if __name__ == "__main__":
+    unittest.main()

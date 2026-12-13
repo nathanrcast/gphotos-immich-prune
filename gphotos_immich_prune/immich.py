@@ -1,0 +1,75 @@
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+
+from . import store
+
+
+class ImmichError(Exception):
+    pass
+
+
+def _config():
+    url = os.environ.get("IMMICH_URL", "").rstrip("/")
+    key = os.environ.get("IMMICH_API_KEY", "")
+    if not url or not key:
+        raise ImmichError("set IMMICH_URL and IMMICH_API_KEY in the environment")
+    return url, key
+
+
+def _post(url, key, body, retries=3):
+    data = json.dumps(body).encode()
+    req = urllib.request.Request(
+        url, data=data, method="POST",
+        headers={"x-api-key": key, "Content-Type": "application/json", "Accept": "application/json"},
+    )
+    for attempt in range(retries):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                raise ImmichError(f"Immich rejected the API key (HTTP {e.code}); it needs asset.read")
+            if e.code >= 500 and attempt < retries - 1:
+                time.sleep(2 ** attempt)
+                continue
+            raise ImmichError(f"Immich HTTP {e.code} from {url}")
+        except urllib.error.URLError as e:
+            if attempt < retries - 1:
+                time.sleep(2 ** attempt)
+                continue
+            raise ImmichError(f"cannot reach Immich: {e.reason}")
+    raise ImmichError("unreachable")
+
+
+def iter_pages(url, key, size=1000):
+    page = 1
+    while page:
+        body = {"page": page, "size": size, "withExif": True, "withDeleted": False}
+        res = _post(f"{url}/api/search/metadata", key, body)
+        assets = res.get("assets") or {}
+        yield assets.get("items") or []
+        nxt = assets.get("nextPage")
+        page = int(nxt) if nxt else 0
+
+
+def refresh_index(db, log=print):
+    """Full re-page into the cache; rows no longer returned are dropped."""
+    url, key = _config()
+    seen = set()
+    n = 0
+    for items in iter_pages(url, key):
+        for a in items:
+            store.add_asset(db, a)
+            seen.add(a["id"])
+        n += len(items)
+        log(f"  indexed {n} Immich assets")
+    stale = [r[0] for r in db.execute("SELECT id FROM immich") if r[0] not in seen]
+    for i in range(0, len(stale), 500):
+        chunk = stale[i:i + 500]
+        db.execute(f"DELETE FROM immich WHERE id IN ({','.join('?' * len(chunk))})", chunk)
+    store.set_meta(db, "immich_indexed_at", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    db.commit()
+    return n

@@ -1,0 +1,223 @@
+"""Matching rules. The default for every item is KEEP; trash needs a proof."""
+import json
+import re
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+
+from . import store
+
+TIME_TOL_MS = 2000
+NEAR_MISS_MS = 86_400_000
+DURATION_TOL_S = 1.0
+
+
+@dataclass
+class Options:
+    date_tolerance_ms: int = 0
+    exact_checksum: bool = False
+    only_quota: bool = False
+
+
+@dataclass
+class Decision:
+    media_key: str
+    dedup_key: str
+    file_name: str
+    year: int
+    size: int
+    takes_up_space: object
+    decision: str
+    reason: str
+    tier: str = ""
+    immich_id: str = ""
+    note: str = ""
+
+    def as_dict(self):
+        return asdict(self)
+
+
+def parse_tolerance(text):
+    m = re.fullmatch(r"(\d+)\s*([smhd])", (text or "").strip().lower())
+    if not m:
+        raise ValueError(f"bad tolerance {text!r}; use e.g. 30s, 12h, 1d")
+    return int(m.group(1)) * {"s": 1000, "m": 60_000, "h": 3_600_000, "d": 86_400_000}[m.group(2)]
+
+
+def local_ms(rec):
+    ts = rec.get("timestamp")
+    if ts is None:
+        return None
+    return ts + (rec.get("tzOffset") or 0)
+
+
+def year_of(rec):
+    lm = local_ms(rec)
+    if lm is None:
+        return 0
+    return datetime.fromtimestamp(lm / 1000, tz=timezone.utc).year
+
+
+def is_video(rec):
+    return rec.get("duration") is not None and not rec.get("isLivePhoto")
+
+
+def _dims_equal(rec, row):
+    gw, gh, iw, ih = rec.get("width"), rec.get("height"), row["width"], row["height"]
+    if not (gw and gh and iw and ih):
+        return False
+    return (gw, gh) == (iw, ih) or (gw, gh) == (ih, iw)
+
+
+def _dt(rec, row):
+    """Smallest time difference (ms): wall-clock compare, else UTC compare."""
+    best = None
+    lm = local_ms(rec)
+    if lm is not None and row["local_ms"] is not None:
+        best = abs(lm - row["local_ms"])
+    ts = rec.get("timestamp")
+    if ts is not None and row["utc_ms"] is not None:
+        d = abs(ts - row["utc_ms"])
+        best = d if best is None else min(best, d)
+    return best
+
+
+def _smaller_same_shape(rec, row):
+    gw, gh, iw, ih = rec.get("width"), rec.get("height"), row["width"], row["height"]
+    if not (gw and gh and iw and ih) or iw * ih >= gw * gh:
+        return False
+    a, b = sorted((gw / gh, gh / gw))[0], sorted((iw / ih, ih / iw))[0]
+    return abs(a - b) <= 0.02
+
+
+def _degraded(rec, row):
+    gw, gh = rec.get("width"), rec.get("height")
+    if gw and gh and row["width"] and row["height"] and row["width"] * row["height"] < gw * gh:
+        return "immich resolution below google"
+    if (not is_video(rec) and rec.get("isOriginalQuality") is not False
+            and rec.get("size") and row["size"] is not None and row["size"] < rec["size"]):
+        return "immich file smaller than google original"
+    return ""
+
+
+def _rows(db, sql, args):
+    cur = db.execute(sql, args)
+    cols = [c[0] for c in cur.description]
+    return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+def _candidates(db, rec):
+    if not store.name_key(rec.get("fileName")):
+        return []
+    return _rows(
+        db,
+        "SELECT * FROM immich WHERE name_key=? AND trashed=0 AND offline=0",
+        (store.name_key(rec.get("fileName")),),
+    )
+
+
+def _exact_candidates(db, rec):
+    raw = store.decode_checksum(rec.get("dedupKey"))
+    if not raw:
+        return []
+    return _rows(db, "SELECT * FROM immich WHERE checksum=? AND trashed=0 AND offline=0", (raw,))
+
+
+def _base(rec, decision, reason, tier="", immich_id="", note=""):
+    return Decision(
+        media_key=rec.get("mediaKey", ""), dedup_key=rec.get("dedupKey", ""),
+        file_name=rec.get("fileName") or "", year=year_of(rec), size=rec.get("size") or 0,
+        takes_up_space=rec.get("takesUpSpace"), decision=decision, reason=reason,
+        tier=tier, immich_id=immich_id, note=note,
+    )
+
+
+def _evaluate(rec, row, tier):
+    """Apply the keep checks to one chosen Immich match; return a Decision."""
+    if rec.get("isLivePhoto") and not row["live_video_id"]:
+        return _base(rec, "keep", "live_photo_no_video", tier, row["id"],
+                     "immich copy has no livePhotoVideoId; trashing would drop the video half")
+    if tier != "exact":
+        if is_video(rec):
+            gd = rec["duration"] / 1000.0
+            if row["duration_s"] is None or abs(gd - row["duration_s"]) > DURATION_TOL_S:
+                return _base(rec, "keep", "duration_mismatch", tier, row["id"],
+                             f"google {gd:.1f}s vs immich {row['duration_s']}")
+        why = _degraded(rec, row)
+        if why:
+            return _base(rec, "keep", "degraded", tier, row["id"], why)
+    return _base(rec, "trash", "matched", tier, row["id"])
+
+
+def decide_one(db, rec, opts):
+    if rec.get("inSharedAlbum") is True:
+        return _base(rec, "keep", "shared_album")
+    if rec.get("isOwned") is not True:
+        return _base(rec, "keep", "not_owned" if rec.get("isOwned") is False else "unknown_owner")
+    if rec.get("inSharedAlbum") is not False:
+        return _base(rec, "keep", "unknown_album_info")
+    if rec.get("timestamp") is None:
+        return _base(rec, "keep", "no_timestamp")
+
+    if opts.exact_checksum:
+        ex = _exact_candidates(db, rec)
+        if ex:
+            ex.sort(key=lambda r: (not r["live_video_id"], r["id"]))
+            return _evaluate(rec, ex[0], "exact")
+
+    meta, tol, near, smaller = [], [], [], []
+    for row in _candidates(db, rec):
+        d = _dt(rec, row)
+        if d is None:
+            continue
+        if not _dims_equal(rec, row):
+            if d <= TIME_TOL_MS and _smaller_same_shape(rec, row):
+                smaller.append(row)
+            continue
+        if d <= TIME_TOL_MS:
+            meta.append((d, row))
+        elif opts.date_tolerance_ms and d <= opts.date_tolerance_ms:
+            tol.append((d, row))
+        elif d <= max(NEAR_MISS_MS, opts.date_tolerance_ms):
+            near.append((d, row))
+
+    for group, tier in ((meta, "metadata"), (tol, "metadata_tolerance")):
+        if group:
+            group.sort(key=lambda x: (bool(_degraded(rec, x[1])), not x[1]["live_video_id"], x[0], x[1]["id"]))
+            dec = _evaluate(rec, group[0][1], tier)
+            if tier == "metadata_tolerance" and dec.decision == "trash":
+                dec.note = f"date differs by {group[0][0] / 1000:.0f}s (opt-in tolerance)"
+            return dec
+    if smaller:
+        return _base(rec, "keep", "degraded", "metadata", smaller[0]["id"],
+                     "same name and time, but immich copy has lower resolution")
+    if near:
+        near.sort(key=lambda x: x[0])
+        return _base(rec, "keep", "near_miss", "", near[0][1]["id"],
+                     f"same name and dimensions, date differs by {near[0][0] / 1000:.0f}s")
+    return _base(rec, "keep", "unmatched")
+
+
+def decide(db, records, opts=None):
+    opts = opts or Options()
+    out = [decide_one(db, r, opts) for r in records]
+
+    by_immich = {}
+    for d in out:
+        if d.decision == "trash":
+            by_immich.setdefault(d.immich_id, []).append(d)
+    for ds in by_immich.values():
+        if len(ds) > 1:
+            for d in ds:
+                d.decision, d.reason = "keep", "many_to_one"
+                d.note = f"{len(ds)} google items map to immich asset {d.immich_id}"
+
+    if opts.only_quota:
+        for d in out:
+            if d.decision == "trash" and d.takes_up_space is not True:
+                d.decision = "keep"
+                d.reason = "only_quota_free" if d.takes_up_space is False else "only_quota_unknown"
+    return out
+
+
+def decisions_to_json(ds):
+    return json.dumps([d.as_dict() for d in ds])
