@@ -1,71 +1,270 @@
 # gphotos-immich-prune
 
-Free up Google Photos storage after moving your library to [Immich](https://immich.app), without trusting a blind "delete everything". It moves a Google Photos item to **Google Trash** only when your Immich server provably has an equal-or-better copy, and it never touches items in shared albums or items you do not own.
+Free up Google Photos storage after moving your library to [Immich](https://immich.app) — without a blind "delete everything".
 
-Everything defaults to **keep**. A read-only dry run shows exactly what would be trashed before anything changes.
+`gphotos-immich-prune` moves a Google Photos item to **Google Trash** only when your Immich server provably holds an equal-or-better copy of it. Items in **shared albums** and items **you don't own** (partner sharing, photos others added to albums) are never touched. Every step before the last one is read-only, so you get a full dry-run report before anything changes.
+
+> **Status: alpha (v0.1).** The matcher is tested; the browser side talks to undocumented Google Photos endpoints and has not yet been validated across many accounts. Run **Probe** first, pilot with 10 items, and keep your Immich backups healthy. Reports from Probe runs are welcome as issues (strip your filenames first).
+
+## Contents
+
+- [How it works](#how-it-works)
+- [Why it runs in the browser](#why-it-runs-in-the-browser)
+- [Requirements](#requirements)
+- [Install](#install)
+- [Walkthrough](#walkthrough)
+- [Large libraries: year by year](#large-libraries-year-by-year)
+- [Matching rules](#matching-rules)
+- [Output files](#output-files)
+- [CLI reference](#cli-reference)
+- [Safety model](#safety-model)
+- [Undoing a trash run](#undoing-a-trash-run)
+- [Privacy](#privacy)
+- [Troubleshooting](#troubleshooting)
+- [Limitations](#limitations)
+- [Credit](#credit) · [License](#license)
+
+## How it works
+
+```
+ photos.google.com (your logged-in tab)          your computer                       Immich
+ ┌──────────────────────────────┐   inventory   ┌──────────────────────────┐  asset.read  ┌────────┐
+ │ userscript: 0 Probe          │──── JSON ────▶│ CLI: 2 match  (dry run)  │◀─────────────│  API   │
+ │             1 Export         │               │   summary.txt report.csv │              └────────┘
+ │             3 Trash from plan│◀── plan.json ─│   sample.csv  plan.json  │
+ └──────────────────────────────┘               └──────────────────────────┘
+```
+
+1. **Export** (read-only) — the userscript lists your Google library, works out which items are in shared albums or shared links, and downloads an inventory JSON.
+2. **Match** (read-only, the dry run) — the CLI pages your Immich assets into a local SQLite cache, decides *trash* or *keep* for every Google item, and writes a human-readable report plus a `plan.json` of items to trash.
+3. **Trash** — the userscript loads `plan.json`, re-checks every item live, and moves the survivors to Google Trash (recoverable for 60 days).
+
+Only step 3 changes anything, and only by moving items to Trash.
 
 ## Why it runs in the browser
 
-Since 31 March 2025 the official Google Photos Library API can only see items an app created itself, and it never had a delete call. There is no supported way to read a whole library or trash items programmatically. This tool therefore uses the same internal `batchexecute` calls the Google Photos web app makes, from a userscript running in your own logged-in tab. The matching logic lives in a stdlib-only Python CLI so it can be tested and reviewed.
+Since **31 March 2025** the official Google Photos Library API only returns media that the calling app itself uploaded, and it has never had a delete method. There is no supported way for a third-party tool to read your whole library or trash items.
 
-**Disclaimer:** these are undocumented internal endpoints. They can change or break at any time, and using them may be against Google's terms. Use at your own risk, start with a pilot of a few items, and keep your Immich backups healthy. Items go to Trash (recoverable for 60 days); the tool never empties Trash or deletes permanently.
+So the Google side uses the same internal `batchexecute` calls that the Google Photos web app makes, from a userscript running in your own logged-in tab. No password, cookie or token ever leaves the browser. The matching logic lives in a small, dependency-free Python CLI so it can be read, tested and run offline against your Immich server.
+
+**Disclaimer:** these are undocumented endpoints. They can change or break without notice, and automated use may be against Google's terms of service. You use this at your own risk.
+
+## Requirements
+
+- A desktop browser with **Tampermonkey** or **Violentmonkey**.
+- **Python 3.10+** (standard library only — no packages to install).
+- An **Immich** server you can reach from the machine running the CLI, and an API key with only the **`asset.read`** permission.
+- Your photos already in Immich (via the mobile app, an external library, Takeout import, `immich-go`, etc.). Anything Immich doesn't have is simply kept.
 
 ## Install
 
-1. Userscript: install Tampermonkey or Violentmonkey, then add `userscript/gphotos-immich-prune.user.js` as a new script. Open `https://photos.google.com` and an overlay appears at the bottom right.
-2. CLI (Python 3.10+, no dependencies): `pip install .` gives `gphotos-immich-prune`, or run `python3 -m gphotos_immich_prune` from a checkout.
-3. Immich: create an API key with only the `asset.read` permission, then
+**Userscript**
 
+1. Install [Tampermonkey](https://www.tampermonkey.net/) or [Violentmonkey](https://violentmonkey.github.io/).
+2. Open [`userscript/gphotos-immich-prune.user.js` (raw)](https://raw.githubusercontent.com/nathanrcast/gphotos-immich-prune/main/userscript/gphotos-immich-prune.user.js) — the extension offers to install it. Or create a new script and paste the file in.
+3. Open <https://photos.google.com>. A small overlay appears at the bottom right.
+4. Allow **multiple downloads** for photos.google.com when the browser asks (exports are one file per year).
+
+**CLI**
+
+```bash
+git clone https://github.com/nathanrcast/gphotos-immich-prune
+cd gphotos-immich-prune
+python3 -m gphotos_immich_prune --help        # run from the checkout
+# or: pip install .   →   gphotos-immich-prune --help
 ```
+
+**Immich API key** — Immich → Account Settings → API Keys → New key, grant only `asset.read`. Then:
+
+```bash
 export IMMICH_URL=http://immich.local:2283
-export IMMICH_API_KEY=...
+export IMMICH_API_KEY=...            # read from the environment, never printed or logged
 ```
 
-The key is read from the environment and never printed or logged.
+Delete the key in Immich when you're finished.
 
-## Probe once, then three steps
+## Walkthrough
 
-Only the last step writes anything.
+### 0. Probe (once, read-only)
 
-0. **Probe** (overlay button, read-only). Prints raw and parsed responses for a few items to the console and downloads `probe.json`. Use it once to confirm the field positions work for your account and whether batch info carries filenames. It contains your filenames, so review it before sharing.
-1. **Export** (read-only). Pick a year (or a date range), press Export. It lists the library, finds shared albums and shared links, collects filename, size and quality, and downloads one `google-inventory-<year>.json` per year. Progress is checkpointed in IndexedDB; reload or crash and press Export again to resume.
-2. **Match** (CLI, the dry run):
+Press **Probe**. It fetches a handful of items and one shared album, prints the raw and parsed responses to the browser console, and downloads `probe.json`. Use it to confirm that:
+
+- items parse with sensible dates, sizes and dimensions;
+- shared albums are detected;
+- batch info returns filenames (otherwise Export falls back to a slower per-item lookup);
+- whether Google's `dedupKey` equals the SHA-1 Immich stores (Probe prints it as hex — compare with a known asset). Only if it does should you use `--exact-checksum`.
+
+`probe.json` contains your filenames; review it before sharing.
+
+### 1. Export (read-only)
+
+Fill the scope — a **year** (e.g. `2015`) or a **from/to** date range — and press **Export**. Leaving the scope blank exports everything.
+
+Export lists the library, builds the shared-album/shared-link index, collects filename, size, quality and "counts against storage" for each item, and downloads `google-inventory-<year>.json`. Progress is saved in IndexedDB: if you **Stop**, reload, or the laptop sleeps, press Export again with the same scope and it resumes. **Reset saved progress** clears it.
+
+### 2. Match (the dry run)
+
+```bash
+python3 -m gphotos_immich_prune match google-inventory-2015.json --year 2015 --out out/2015
+```
+
+The first run pages every Immich asset into `.cache/prune.db` (add `--refresh-index` later to re-page). Then read:
+
+- `out/2015/summary.txt` — per-year counts: trash, each keep reason, and GB freed;
+- `out/2015/sample.csv` — 25 random *trash* rows per year: open a few in Immich and Google and check they really are the same photo;
+- `out/2015/report.csv` — every item with its decision and reason.
+
+Nothing in Google or Immich changes. Repeat with different flags as often as you like.
+
+Example `summary.txt`:
 
 ```
-gphotos-immich-prune match google-inventory-2015.json --year 2015 --out out/2015
+year  items  trash  degraded  near_miss  shared_album  unmatched  quota_GB  free_GB
+----  -----  -----  --------  ---------  ------------  ---------  --------  -------
+2015   1842   1512        12        103            61        154      7.84     0.00
+total  1842   1512        12        103            61        154      7.84     0.00
 ```
 
-This indexes Immich into `.cache/prune.db` (first run pages every asset; use `--refresh-index` to re-page later) and writes `summary.txt` (per-year table), `report.csv` (one row per item with the decision and reason), `sample.csv` (25 random trash rows per year for spot checks) and `plan.json`. Nothing in Google or Immich is changed.
+### 3. Trash from plan
 
-3. **Trash from plan** (overlay). Load `plan.json`. The overlay shows the count and the first 20 filenames, wants you to type the count, and has a "first N only" field for a pilot. Each batch (at most 25) is re-checked live; items now in a shared album, no longer owned, renamed or with a changed key are skipped. Items move to Trash and `trash-log.json` is downloaded. Plans older than 7 days or from another account are refused.
+1. In the overlay, pick `out/2015/plan.json` under **Trash plan**. It shows the count and the first 20 filenames.
+2. For the first run, enter **10** in *first N only (pilot)*.
+3. Type the item count into the confirm box and press **Start trash**.
+4. Check those items in Google Photos → Trash and confirm your shared albums are intact.
+5. Clear the pilot field and run the rest of the plan.
 
-## What gets matched
-
-Trash requires an Immich asset that is not trashed or offline and is at least as good:
-
-- same filename (case-insensitive, ignoring Google's `(1)` suffix), same capture time (within 2 s, wall-clock or UTC) and same dimensions (rotation tolerated). Filename alone never matches, because camera names repeat across years.
-- videos also need duration within 1 s.
-- opt-in `--exact-checksum` matches the Google `dedupKey` against Immich's SHA-1 checksum; leave it off unless the probe shows they are the same value.
-
-Everything else is kept, with a reason in the report: `shared_album`, `not_owned`, `unknown_album_info`, `degraded` (Immich copy smaller), `live_photo_no_video`, `duration_mismatch`, `many_to_one`, `near_miss` (same name and size, date off by up to a day; trashed only if you pass `--date-tolerance 1d` after reviewing them), `unmatched`.
-
-`--only-quota` limits the plan to items that count against your Google quota (Storage-saver uploads from before June 2021 do not, so trashing them frees nothing).
+Each batch (at most 25) is re-checked live first; anything now in a shared album, not owned, renamed or with a changed key is skipped. A `trash-log.json` with every trashed key is downloaded (also via **Download log**). Plans older than 7 days, or made for a different Google account, are refused — re-export and re-match instead.
 
 ## Large libraries, year by year
 
-For tens of thousands of items, work one year at a time: export year, match `--year`, read `summary.txt` and `sample.csv`, pilot 10, then trash the rest of that year. Per-item info can take hours if batch info does not carry filenames; it is serial with jitter by design, so leave the tab open overnight. Allow multiple downloads for photos.google.com or the browser may block the per-year files.
+Libraries going back 15+ years with tens of thousands of items work best one year at a time:
+
+```
+for each year:  Export year → match --year → read summary + sample → pilot 10 → trash the rest
+```
+
+- **Time:** listing is fast. Per-item details are fetched serially with a 350–750 ms random gap; if batch info lacks filenames the fallback is about one item per half-second (≈ 8 h for 60k items). Leave the tab open overnight — it resumes if interrupted.
+- **Memory:** state lives in IndexedDB and SQLite, not in RAM or localStorage, so library size isn't a limit.
+- **Old cameras:** `IMG_0001.JPG` / `DSC_0001.JPG` repeat many times over the years. A filename alone never matches — the capture time and dimensions must agree too.
+- **Photos without EXIF:** if Google's date is really the upload date, they show up as `unmatched` and are kept.
+- **Photos you imported into Immich from Google Takeout/downloads:** Google strips EXIF from some files, so Immich may date them by file time and the exact-time match misses. They appear as `near_miss`. Review a sample; if they look right, re-run with `--date-tolerance 1d`.
+- **Storage that actually frees up:** "High quality"/Storage-saver uploads from before June 2021 don't count toward your quota. `summary.txt` splits `quota_GB` (frees space) from `free_GB` (doesn't); `--only-quota` limits the plan to items that free space.
+
+## Matching rules
+
+The default for every item is **keep**. An item is marked *trash* only if **all** hold:
+
+1. It is owned by you and is in no shared album or shared link (and that information was fetched successfully).
+2. An Immich asset that is not trashed or offline has:
+   - the same filename (case-insensitive; Google's `(1)` duplicate suffix ignored),
+   - the same capture time within 2 seconds (compared as local wall-clock, or UTC),
+   - the same dimensions (90° rotation allowed),
+   - for videos, the same duration within 1 second.
+3. The Immich copy is not lower resolution, and for original-quality photos not a smaller file.
+4. For a Google live/motion photo, the Immich copy also has its video part.
+5. No other Google item matches the same Immich asset.
+
+Optional tiers:
+
+- `--exact-checksum` — Google `dedupKey` equals Immich's SHA-1 checksum. Off by default; enable only after Probe shows the two agree.
+- `--date-tolerance 1d` — accept a same-name, same-dimension match whose date differs by up to the given gap.
+
+Keep reasons in the report:
+
+| Reason | Meaning |
+|---|---|
+| `shared_album` | In a shared album or shared link — trashing would remove it there. |
+| `not_owned` / `unknown_owner` | Partner-shared or added by someone else, or ownership couldn't be read. |
+| `unknown_album_info` | Album membership couldn't be fetched — kept to be safe. |
+| `no_timestamp` | Google returned no capture time. |
+| `unmatched` | Immich has no asset with this name, time and size. |
+| `near_miss` | Same name and dimensions, date off by up to a day. See `--date-tolerance`. |
+| `degraded` | Immich's copy is lower resolution or smaller than Google's original. |
+| `duration_mismatch` | Video length differs. |
+| `live_photo_no_video` | Immich has the still but not the motion part. |
+| `many_to_one` | Several Google items match one Immich asset — ambiguous. |
+| `only_quota_free` / `only_quota_unknown` | Excluded by `--only-quota`. |
+
+## Output files
+
+| File | Written by | Contents |
+|---|---|---|
+| `probe.json` | userscript | Raw + parsed samples for diagnosis. |
+| `google-inventory-<scope>.json` | userscript | One record per item: keys, timestamp, tz offset, dimensions, duration, filename, size, quality, ownership, shared flag. |
+| `.cache/prune.db` | CLI | SQLite cache of Immich assets and the last match. |
+| `summary.txt` | CLI | Per-year table of decisions and GB freed. |
+| `report.csv` | CLI | `year, decision, reason, tier, file_name, media_key, dedup_key, size, takes_up_space, immich_id, note` for every item. |
+| `sample.csv` | CLI | Same columns, 25 random trash rows per year. |
+| `plan.json` | CLI | Items to trash, account id, scope, inventory hash, creation time. |
+| `trash-log.json` | userscript | Every item moved to Trash, with timestamps and skip reasons. |
+
+All of these contain your filenames and are git-ignored.
+
+## CLI reference
+
+```
+python3 -m gphotos_immich_prune [--db PATH] COMMAND ...
+
+index                          page all Immich assets into the cache
+match INVENTORY.json [...]     dry run: write summary.txt, report.csv, sample.csv, plan.json
+    --year YYYY | --from YYYY-MM-DD --to YYYY-MM-DD
+    --date-tolerance 1d        opt in: accept near-miss dates within the gap (s/m/h/d)
+    --exact-checksum           opt in: match dedupKey against Immich SHA-1
+    --only-quota               plan only items that free Google storage
+    --refresh-index            re-page Immich before matching
+    --out DIR                  output directory (default: .)
+report [--year YYYY] [--out DIR]   re-render outputs from the last match
+```
+
+`--db` defaults to `.cache/prune.db`. `index` and `match` need `IMMICH_URL` and `IMMICH_API_KEY`.
 
 ## Safety model
 
-- Default KEEP; every unknown keeps.
-- Serial calls with 350-750 ms jitter, exponential backoff on 429/5xx. On an auth error it re-reads tokens, then pauses and asks for a tab reload, never skipping items.
-- The only write call moves items to Trash. No empty-trash, no permanent delete.
-- Freed space shows up only after Trash is purged or emptied by you in Google Photos.
+- **Default keep.** Every unknown — missing album info, owner, filename, dimensions or duration — keeps the item.
+- **One write call.** The only modifying request is "move to Trash". The tool never empties Trash and never deletes permanently.
+- **Typed confirmation and a pilot field** before any trash run.
+- **Live re-check** of each batch against the current state of your library.
+- **Plan expiry and account check** — stale or foreign plans are refused.
+- **Polite pacing.** Serial requests with random 350–750 ms gaps; exponential backoff on HTTP 429/5xx; on auth errors it refreshes tokens, then pauses and asks for a reload rather than skipping items.
+
+## Undoing a trash run
+
+Everything trashed sits in **Google Photos → Trash** for 60 days; select and **Restore**. `trash-log.json` lists exactly what was moved and when, so you can find it. Storage is only released once Trash is emptied or the items expire.
+
+## Privacy
+
+Everything runs locally. The userscript talks only to photos.google.com in your own session; the CLI talks only to your Immich server. Nothing is sent anywhere else, and there is no telemetry.
+
+## Troubleshooting
+
+- **No overlay on photos.google.com** — check the userscript is enabled for the site and reload.
+- **Export stops with an auth message** — your session token expired; reload the tab and press Export again (it resumes).
+- **Only the first year file downloaded** — allow multiple downloads for photos.google.com.
+- **`403 Missing required permission: asset.read`** — the Immich key needs `asset.read`.
+- **Everything is `unmatched`** — compare a known photo in `probe.json` and Immich: filename, dimensions and time should agree. A wrong timezone shows as a whole-hour offset; please open an issue with the (redacted) Probe output.
+- **Lots of `near_miss`** — usually Immich copies that came from Google downloads with EXIF stripped; see `--date-tolerance`.
+- **Firefox + Violentmonkey: Probe shows no session tokens** — the script reads page data through `unsafeWindow`; make sure its `@grant unsafeWindow` header is intact.
+
+## Limitations
+
+- Undocumented Google endpoints: field positions and units come from Google Photos Toolkit and may drift. Probe exists to catch that.
+- Archived and locked-folder items aren't treated specially beyond the rules above; the Locked Folder isn't visible to the web app at all.
+- Items only in someone else's shared album aren't in your library and can't be trashed by you anyway.
+- No restore command; use Google Photos → Trash.
+
+## Contributing
+
+Issues and PRs are welcome. Run the checks before sending a change:
+
+```bash
+python3 -m unittest discover -s tests
+node --check userscript/gphotos-immich-prune.user.js
+```
 
 ## Credit
 
-The RPC ids, payload shapes and response layouts come from [Google Photos Toolkit](https://github.com/xob0t/Google-Photos-Toolkit) by xob0t (MIT). See `THIRD_PARTY_NOTICES`.
+RPC ids, payload shapes and response layouts come from [Google Photos Toolkit](https://github.com/xob0t/Google-Photos-Toolkit) by xob0t (MIT). See `THIRD_PARTY_NOTICES`.
 
 ## License
 
-MIT. See `LICENSE`.
+MIT — see `LICENSE`.

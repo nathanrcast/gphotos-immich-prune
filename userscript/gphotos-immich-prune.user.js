@@ -4,6 +4,9 @@
 // @version      0.1.0
 // @description  Export a Google Photos inventory, then move Immich-verified items to Google Trash. Read-only except "Trash from plan".
 // @license      MIT
+// @homepageURL  https://github.com/nathanrcast/gphotos-immich-prune
+// @downloadURL  https://raw.githubusercontent.com/nathanrcast/gphotos-immich-prune/main/userscript/gphotos-immich-prune.user.js
+// @updateURL    https://raw.githubusercontent.com/nathanrcast/gphotos-immich-prune/main/userscript/gphotos-immich-prune.user.js
 // @match        https://photos.google.com/*
 // @grant        unsafeWindow
 // @run-at       document-idle
