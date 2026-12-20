@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         gphotos-immich-prune
 // @namespace    https://github.com/nathanrcast/gphotos-immich-prune
-// @version      0.1.0
+// @version      0.2.0
 // @description  Export a Google Photos inventory, then move Immich-verified items to Google Trash. Read-only except "Trash from plan".
 // @license      MIT
 // @homepageURL  https://github.com/nathanrcast/gphotos-immich-prune
@@ -145,7 +145,7 @@
       width: it[1] && it[1][1], height: it[1] && it[1][2],
       duration: ext[76647426] ? ext[76647426][0] : null,
       isLivePhoto: !!ext[146008172],
-      isOwned: !(Array.isArray(it[7]) && it[7].some((s) => Array.isArray(s) && s.includes(27))),
+      isOwned: Array.isArray(it[7]) ? !it[7].some((s) => Array.isArray(s) && s.includes(27)) : null,
     };
   }
   function parseLibraryPage(d) {
@@ -159,7 +159,7 @@
     return { items: (d && d[0] || []).map(parseAlbum), nextPageId: d && d[1] };
   }
   function parseAlbumItemsPage(d) {
-    return { items: (d && d[1] || []).map((i) => ({ mediaKey: i[0], dedupKey: i[3] })), nextPageId: d && d[2] };
+    return { items: (d && d[1] || []).map((i) => ({ mediaKey: i[0], dedupKey: i[3], timestamp: i[2] })), nextPageId: d && d[2] };
   }
   function parseLinksPage(d) {
     return { items: (d && d[0] || []).map((i) => ({ mediaKey: i[6], linkId: i[17] })), nextPageId: d && d[1] };
@@ -233,6 +233,13 @@
   async function idbClear(store) { const d = await db(); return wrap(d.transaction(store, 'readwrite').objectStore(store).clear()); }
   const metaGet = async (k) => { const r = await idbGet('meta', k); return r ? r.v : undefined; };
   const metaSet = (k, v) => idbPutMany('meta', [{ k, v }]);
+
+  async function ensureAccount(t) {
+    if (!t.account) throw new Error('cannot read the Google account id; reload the tab');
+    const saved = await metaGet('account');
+    if (saved === undefined) await metaSet('account', t.account);
+    else if (saved !== t.account) throw new Error('saved progress belongs to another Google account; press "Reset saved progress" (download the trash log first if you need it), then retry');
+  }
 
   // ---------- scope ----------
   function readScope() {
@@ -345,6 +352,19 @@
     let mode = (await metaGet('infoMode')) || 'batch';
     log(`file info for ${all.length} items (mode ${mode})`);
     let done = 0;
+    const retry = [];
+    const infoItem = async (r) => {
+      try {
+        const x = await api.itemExt(r.mediaKey);
+        Object.assign(r, pick(x), { infoDone: true });
+        await idbPutMany('records', [r]);
+      } catch (e) {
+        if (!(e instanceof RpcRejected)) throw e;
+        log(`item info rejected for ${r.mediaKey.slice(0, 8)}...; left without a filename (will be kept)`);
+        r.infoDone = true; r.infoFailed = true;
+        await idbPutMany('records', [r]);
+      }
+    };
     for (let i = 0; i < all.length;) {
       checkStop();
       if (mode === 'batch') {
@@ -357,25 +377,27 @@
           mode = 'item'; await metaSet('infoMode', mode);
           continue;
         }
+        retry.push(...chunk.filter((r) => !got.includes(r)));
         got.forEach((r) => Object.assign(r, pick(by.get(r.mediaKey)), { infoDone: true }));
         await idbPutMany('records', got);
         i += chunk.length; done += got.length;
       } else {
         const r = all[i];
-        try {
-          const x = await api.itemExt(r.mediaKey);
-          Object.assign(r, pick(x), { infoDone: true });
-          await idbPutMany('records', [r]);
-        } catch (e) {
-          if (!(e instanceof RpcRejected)) throw e;
-          log(`item info rejected for ${r.mediaKey.slice(0, 8)}...; left without a filename (will be kept)`);
-          r.infoDone = true; r.infoFailed = true;
-          await idbPutMany('records', [r]);
-        }
+        await infoItem(r);
         i++; done++;
       }
       await metaSet(`info:${scope.key}`, { cursor: i });
       setStatus(`file info: ${i}/${all.length}`);
+    }
+    if (retry.length) {
+      log(`retrying ${retry.length} batch misses per-item`);
+      for (let j = 0; j < retry.length; j++) {
+        checkStop();
+        await infoItem(retry[j]);
+        done++;
+        setStatus(`file info retry: ${j + 1}/${retry.length}`);
+      }
+      log(`retried ${retry.length} item(s) per-item`);
     }
     log(`file info done: ${done} items`);
   }
@@ -385,6 +407,7 @@
   async function doExport() {
     const scope = readScope();
     const t = readTokens();
+    await ensureAccount(t);
     await runListing(scope);
     const shared = await runShared();
     await runInfo(scope);
@@ -442,6 +465,47 @@
       const p = await api.albumItems(a.mediaKey, null, a.authKey);
       return { album: a, raw: p.raw, parsed: p.items.slice(0, 5) };
     });
+    await step('sharedKeyCheck', async () => {
+      const all = [];
+      let pid = null;
+      do { const p = await api.albums(pid); all.push(...p.items); pid = p.nextPageId || null; } while (pid);
+      const shared = all.filter((a) => a.isShared);
+      log(`probe: ${all.length} albums, ${shared.length} shared. Compare sharedAlbumCount with the number of shared albums on photos.google.com/sharing (including albums others shared that you joined or added to).`);
+      const res = { albumCount: all.length, sharedAlbumCount: shared.length };
+      if (!shared.length) { res.note = 'no shared album'; return res; }
+      const a = shared[0];
+      const ai = await api.albumItems(a.mediaKey, null, a.authKey);
+      const checks = [];
+      for (const it of ai.items.filter((x) => typeof x.timestamp === 'number').slice(0, 5)) {
+        const lib = await api.library(null, it.timestamp + 1, 50);
+        const byMk = lib.items.find((l) => l.mediaKey === it.mediaKey);
+        const byDk = byMk ? null : lib.items.find((l) => it.dedupKey && l.dedupKey === it.dedupKey);
+        const found = byMk || byDk;
+        const c = { match: byMk ? 'mediaKey' : byDk ? 'dedupKey' : 'not found in library page' };
+        if (found) {
+          const x = await api.itemExt(found.mediaKey);
+          c.recheckSeesShared = x.albums ? x.albums.some((al) => al.isShared) : null;
+          c.sourceCode = x.sourceCode;
+        }
+        checks.push(c);
+      }
+      res.checks = checks;
+      const foundN = checks.filter((c) => c.match !== 'not found in library page');
+      res.summary = {
+        checked: checks.length,
+        matchedByMediaKey: checks.filter((c) => c.match === 'mediaKey').length,
+        matchedByDedupKey: checks.filter((c) => c.match === 'dedupKey').length,
+        notFound: checks.length - foundN.length,
+        recheckSeesSharedTrue: foundN.filter((c) => c.recheckSeesShared === true).length,
+        recheckSeesSharedFalse: foundN.filter((c) => c.recheckSeesShared === false).length,
+        recheckSeesSharedNull: foundN.filter((c) => c.recheckSeesShared == null).length,
+      };
+      log(`probe sharedKeyCheck: ${JSON.stringify(res.summary)}`);
+      if (!foundN.length) log('could not verify shared-album key matching: no owned items found in the first shared album');
+      else if (foundN.some((c) => c.recheckSeesShared !== true)) log('WARNING: live re-check cannot see shared-album membership; do not trash until fixed');
+      else log('shared-album key matching verified on the sampled items');
+      return res;
+    });
     await step('F2A0H', async () => { const p = await api.links(null); return { raw: p.raw, parsed: p.items.slice(0, 5) }; });
     console.log('[gphotos-immich-prune] probe', out);
     download('probe.json', out);
@@ -455,6 +519,7 @@
     ui.confirm.disabled = true;
     const p = JSON.parse(await file.text());
     const t = readTokens();
+    await ensureAccount(t);
     if (!p || p.version !== 1 || !Array.isArray(p.items) || !p.account || !p.createdMs) throw new Error('not a valid plan.json');
     if (nowMs() - p.createdMs > PLAN_MAX_AGE_MS) throw new Error('plan is older than 7 days; run `match` again');
     if (p.account !== t.account) throw new Error('plan is for a different Google account; refusing');
@@ -463,7 +528,7 @@
     plan.pending = p.items.filter((i) => !done.has(i.mediaKey));
     ui.confirm.disabled = false;
     log(`plan loaded: ${p.items.length} items (${plan.pending.length} not yet processed). First 20 files:`);
-    p.items.slice(0, 20).forEach((i) => log('  ' + i.fileName));
+    plan.pending.slice(0, 20).forEach((i) => log('  ' + i.fileName));
     log('Type the number of items to trash in the confirm box, then press "Start trash".');
   }
 
@@ -478,6 +543,7 @@
     catch (e) { if (e instanceof RpcRejected) return 'recheck rejected'; throw e; }
     if (!x.dedupKey || x.dedupKey !== item.dedupKey) return 'dedupKey changed';
     if (!x.fileName || x.fileName !== item.fileName) return 'filename changed';
+    if (x.sourceCode == null) return 'owner unknown';
     if (x.sourceCode === 3 || x.sourceCode === 4) return 'not owned';
     if (x.albums && x.albums.some((a) => a.isShared)) return 'in shared album';
     return null;
@@ -488,35 +554,41 @@
     const n = trashTarget();
     if (String(ui.confirm.value).trim() !== String(n)) throw new Error(`type ${n} in the confirm box to proceed`);
     const t = readTokens();
+    await ensureAccount(t);
     if (t.account !== plan.account) throw new Error('account changed since the plan was loaded');
     const todo = plan.pending.slice(0, n);
     log(`trashing ${todo.length} item(s) in batches of up to ${TRASH_BATCH}; items go to Google Trash only`);
     let ok = 0, skipped = 0, failed = 0;
-    for (let i = 0; i < todo.length; i += TRASH_BATCH) {
-      checkStop();
-      const batch = todo.slice(i, i + TRASH_BATCH);
-      const go = [];
-      const entries = [];
-      for (const it of batch) {
-        const why = await recheck(it);
-        if (why) { skipped++; entries.push(logEntry(it, 'skipped', why)); } else go.push(it);
-      }
-      if (go.length) {
-        try {
-          await api.trash(go.map((g) => g.dedupKey));
-          go.forEach((g) => { ok++; entries.push(logEntry(g, 'trashed')); });
-        } catch (e) {
-          if (!(e instanceof RpcRejected)) throw e;
-          for (const g of go) {
-            try { await api.trash([g.dedupKey]); ok++; entries.push(logEntry(g, 'trashed')); }
-            catch (e2) { if (!(e2 instanceof RpcRejected)) throw e2; failed++; entries.push(logEntry(g, 'failed', e2.message)); }
+    const processed = new Set();
+    try {
+      for (let i = 0; i < todo.length; i += TRASH_BATCH) {
+        checkStop();
+        const batch = todo.slice(i, i + TRASH_BATCH);
+        const go = [];
+        const entries = [];
+        for (const it of batch) {
+          const why = await recheck(it);
+          if (why) { skipped++; entries.push(logEntry(it, 'skipped', why)); } else go.push(it);
+        }
+        if (go.length) {
+          try {
+            await api.trash(go.map((g) => g.dedupKey));
+            go.forEach((g) => { ok++; entries.push(logEntry(g, 'trashed')); });
+          } catch (e) {
+            if (!(e instanceof RpcRejected)) throw e;
+            for (const g of go) {
+              try { await api.trash([g.dedupKey]); ok++; entries.push(logEntry(g, 'trashed')); }
+              catch (e2) { if (!(e2 instanceof RpcRejected)) throw e2; failed++; entries.push(logEntry(g, 'failed', e2.message)); }
+            }
           }
         }
+        await idbPutMany('trashlog', entries);
+        entries.forEach((e) => processed.add(e.mediaKey));
+        setStatus(`trash: ${Math.min(i + TRASH_BATCH, todo.length)}/${todo.length} (trashed ${ok}, skipped ${skipped}, failed ${failed})`);
       }
-      await idbPutMany('trashlog', entries);
-      setStatus(`trash: ${Math.min(i + TRASH_BATCH, todo.length)}/${todo.length} (trashed ${ok}, skipped ${skipped}, failed ${failed})`);
+    } finally {
+      plan.pending = plan.pending.filter((x) => !processed.has(x.mediaKey));
     }
-    plan.pending = plan.pending.slice(n);
     log(`trash run finished: trashed ${ok}, skipped ${skipped}, failed ${failed}. Trash is recoverable for 60 days; nothing was emptied.`);
     await downloadTrashLog();
   }

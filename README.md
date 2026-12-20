@@ -90,7 +90,7 @@ Delete the key in Immich when you're finished.
 Press **Probe**. It fetches a handful of items and one shared album, prints the raw and parsed responses to the browser console, and downloads `probe.json`. Use it to confirm that:
 
 - items parse with sensible dates, sizes and dimensions;
-- shared albums are detected;
+- shared albums are detected, and `sharedKeyCheck` finds sampled shared-album items in the library under the keys Export relies on (also compare its `sharedAlbumCount` with the shared albums listed at photos.google.com/sharing);
 - batch info returns filenames (otherwise Export falls back to a slower per-item lookup);
 - whether Google's `dedupKey` equals the SHA-1 Immich stores (Probe prints it as hex — compare with a known asset). Only if it does should you use `--exact-checksum`.
 
@@ -108,7 +108,7 @@ Export lists the library, builds the shared-album/shared-link index, collects fi
 python3 -m gphotos_immich_prune match google-inventory-2015.json --year 2015 --out out/2015
 ```
 
-The first run pages every Immich asset into `.cache/prune.db` (add `--refresh-index` later to re-page). Then read:
+The first run pages every Immich asset into `.cache/prune.db` (it re-pages automatically when the cache is older than `--max-index-age` hours, default 6; `--refresh-index` forces it). Then read:
 
 - `out/2015/summary.txt` — per-year counts: trash, each keep reason, and GB freed;
 - `out/2015/sample.csv` — 25 random *trash* rows per year: open a few in Immich and Google and check they really are the same photo;
@@ -133,7 +133,7 @@ total  1842   1512        12        103            61        154      7.84     0
 4. Check those items in Google Photos → Trash and confirm your shared albums are intact.
 5. Clear the pilot field and run the rest of the plan.
 
-Each batch (at most 25) is re-checked live first; anything now in a shared album, not owned, renamed or with a changed key is skipped. A `trash-log.json` with every trashed key is downloaded (also via **Download log**). Plans older than 7 days, or made for a different Google account, are refused — re-export and re-match instead.
+Each batch (at most 25) is re-checked live first; anything now in a shared album, not owned, renamed or with a changed key is skipped. A `trash-log.json` with every trashed key is downloaded (also via **Download log**). Saved progress is tied to one Google account: to use a second account in the same browser, press **Reset saved progress** first. Plans older than 7 days, or made for a different Google account, are refused — re-export and re-match instead.
 
 ## Large libraries, year by year
 
@@ -212,6 +212,7 @@ match INVENTORY.json [...]     dry run: write summary.txt, report.csv, sample.cs
     --exact-checksum           opt in: match dedupKey against Immich SHA-1
     --only-quota               plan only items that free Google storage
     --refresh-index            re-page Immich before matching
+    --max-index-age HOURS      re-page automatically when older than this (default 6)
     --out DIR                  output directory (default: .)
 report [--year YYYY] [--out DIR]   re-render outputs from the last match
 ```

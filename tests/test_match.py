@@ -6,7 +6,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from gphotos_immich_prune import match, store  # noqa: E402
+from gphotos_immich_prune import immich, match, store  # noqa: E402
 
 T = 1_600_000_000_000  # ms, 2020-09-13T12:26:40Z
 ISO = "2020-09-13T12:26:40.000Z"
@@ -155,6 +155,24 @@ class NearMissAndQuota(unittest.TestCase):
         self.assertEqual((out["free"].decision, out["free"].reason), ("keep", "only_quota_free"))
         out = {d.media_key: d for d in run([free], [asset()])}
         self.assertEqual(out["free"].decision, "trash")
+
+
+
+class IndexStaleTests(unittest.TestCase):
+    NOW = __import__("datetime").datetime(2026, 1, 1, 12, 0, 0, tzinfo=__import__("datetime").timezone.utc)
+
+    def test_fresh(self):
+        self.assertFalse(immich.index_is_stale("2026-01-01T10:00:00Z", 6, self.NOW))
+
+    def test_old(self):
+        self.assertTrue(immich.index_is_stale("2026-01-01T05:00:00Z", 6, self.NOW))
+
+    def test_missing(self):
+        self.assertTrue(immich.index_is_stale(None, 6, self.NOW))
+        self.assertTrue(immich.index_is_stale("", 6, self.NOW))
+
+    def test_garbage(self):
+        self.assertTrue(immich.index_is_stale("yesterday", 6, self.NOW))
 
 
 if __name__ == "__main__":
