@@ -68,7 +68,7 @@ def parse_duration_s(value):
     if value is None:
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        return float(value) / 1000.0  # Immich >= 4 returns integer milliseconds
     try:
         parts = [float(p) for p in str(value).split(":")]
     except ValueError:

@@ -175,6 +175,17 @@ class IndexStaleTests(unittest.TestCase):
         self.assertTrue(immich.index_is_stale("yesterday", 6, self.NOW))
 
 
+class DurationParsing(unittest.TestCase):
+    def test_v4_integer_milliseconds(self):
+        self.assertEqual(store.parse_duration_s(11369), 11.369)
+
+    def test_legacy_string(self):
+        self.assertAlmostEqual(store.parse_duration_s("0:00:11.369000"), 11.369)
+
+    def test_missing(self):
+        self.assertIsNone(store.parse_duration_s(None))
+
+
 class PagingTests(unittest.TestCase):
     def _run(self, pages):
         from unittest import mock
