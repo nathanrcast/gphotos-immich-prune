@@ -561,31 +561,31 @@
     let ok = 0, skipped = 0, failed = 0;
     const processed = new Set();
     try {
-    for (let i = 0; i < todo.length; i += TRASH_BATCH) {
-      checkStop();
-      const batch = todo.slice(i, i + TRASH_BATCH);
-      const go = [];
-      const entries = [];
-      for (const it of batch) {
-        const why = await recheck(it);
-        if (why) { skipped++; entries.push(logEntry(it, 'skipped', why)); } else go.push(it);
-      }
-      if (go.length) {
-        try {
-          await api.trash(go.map((g) => g.dedupKey));
-          go.forEach((g) => { ok++; entries.push(logEntry(g, 'trashed')); });
-        } catch (e) {
-          if (!(e instanceof RpcRejected)) throw e;
-          for (const g of go) {
-            try { await api.trash([g.dedupKey]); ok++; entries.push(logEntry(g, 'trashed')); }
-            catch (e2) { if (!(e2 instanceof RpcRejected)) throw e2; failed++; entries.push(logEntry(g, 'failed', e2.message)); }
+      for (let i = 0; i < todo.length; i += TRASH_BATCH) {
+        checkStop();
+        const batch = todo.slice(i, i + TRASH_BATCH);
+        const go = [];
+        const entries = [];
+        for (const it of batch) {
+          const why = await recheck(it);
+          if (why) { skipped++; entries.push(logEntry(it, 'skipped', why)); } else go.push(it);
+        }
+        if (go.length) {
+          try {
+            await api.trash(go.map((g) => g.dedupKey));
+            go.forEach((g) => { ok++; entries.push(logEntry(g, 'trashed')); });
+          } catch (e) {
+            if (!(e instanceof RpcRejected)) throw e;
+            for (const g of go) {
+              try { await api.trash([g.dedupKey]); ok++; entries.push(logEntry(g, 'trashed')); }
+              catch (e2) { if (!(e2 instanceof RpcRejected)) throw e2; failed++; entries.push(logEntry(g, 'failed', e2.message)); }
+            }
           }
         }
+        await idbPutMany('trashlog', entries);
+        entries.forEach((e) => processed.add(e.mediaKey));
+        setStatus(`trash: ${Math.min(i + TRASH_BATCH, todo.length)}/${todo.length} (trashed ${ok}, skipped ${skipped}, failed ${failed})`);
       }
-      await idbPutMany('trashlog', entries);
-      entries.forEach((e) => processed.add(e.mediaKey));
-      setStatus(`trash: ${Math.min(i + TRASH_BATCH, todo.length)}/${todo.length} (trashed ${ok}, skipped ${skipped}, failed ${failed})`);
-    }
     } finally {
       plan.pending = plan.pending.filter((x) => !processed.has(x.mediaKey));
     }
