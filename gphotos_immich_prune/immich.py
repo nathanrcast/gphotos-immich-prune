@@ -3,6 +3,7 @@ import os
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 
 from . import store
 
@@ -53,6 +54,23 @@ def iter_pages(url, key, size=1000):
         yield assets.get("items") or []
         nxt = assets.get("nextPage")
         page = int(nxt) if nxt else 0
+
+
+def index_age_hours(indexed_at, now=None):
+    """Age in hours of an ISO UTC timestamp, or None if missing or unparseable."""
+    if not indexed_at:
+        return None
+    try:
+        t = datetime.strptime(indexed_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return None
+    now = now or datetime.now(timezone.utc)
+    return (now - t).total_seconds() / 3600
+
+
+def index_is_stale(indexed_at, max_age_h, now=None):
+    age = index_age_hours(indexed_at, now)
+    return age is None or age > max_age_h
 
 
 def refresh_index(db, log=print):

@@ -46,8 +46,22 @@ def cmd_index(args):
 
 def cmd_match(args):
     db = _open(args.db)
-    if args.refresh_index or store.immich_count(db) == 0:
+    indexed_at = store.get_meta(db, "immich_indexed_at")
+    if args.refresh_index:
+        why = "forced by --refresh-index"
+    elif store.immich_count(db) == 0:
+        why = "index was empty"
+    elif immich.index_is_stale(indexed_at, args.max_index_age):
+        age = immich.index_age_hours(indexed_at)
+        why = "index timestamp missing" if age is None else f"index is {age:.1f} h old (limit {args.max_index_age:g} h)"
+    else:
+        why = None
+    if why:
         immich.refresh_index(db)
+        indexed_at = store.get_meta(db, "immich_indexed_at")
+        print(f"Immich index refreshed ({why}); indexed at {indexed_at}")
+    else:
+        print(f"Immich index reused: indexed at {indexed_at}, {immich.index_age_hours(indexed_at):.1f} h old")
     records, account = _load_inventories(args.inventory)
     scope = {}
     if args.year:
@@ -71,7 +85,7 @@ def cmd_match(args):
         db.execute("INSERT OR REPLACE INTO decisions VALUES (?,?,?)", (d.media_key, d.year, json.dumps(d.as_dict())))
     db.commit()
     os.makedirs(args.out, exist_ok=True)
-    header = f"Immich assets: {store.immich_count(db)}  Google items: {len(records)}  (dry run: nothing was changed)\n"
+    header = f"Immich assets: {store.immich_count(db)} (indexed {indexed_at})  Google items: {len(records)}  (dry run: nothing was changed)\n"
     print(report.write_outputs(decisions, args.out, header))
     path = report.write_plan(decisions, records, account, scope, args.out)
     print(f"plan: {path}  (load it in the userscript to trash; review report.csv and sample.csv first)")
@@ -108,6 +122,8 @@ def build_parser():
                    help="enable the dedupKey==SHA-1 tier (only after the probe confirmed it)")
     s.add_argument("--only-quota", action="store_true", help="plan only items that free Google quota")
     s.add_argument("--refresh-index", action="store_true", help="re-page Immich before matching")
+    s.add_argument("--max-index-age", type=float, default=6.0, metavar="HOURS",
+                   help="re-page Immich automatically when the cached index is older than this (default %(default)s)")
     s.add_argument("--out", default=".", help="output directory (default: current)")
     s.set_defaults(fn=cmd_match)
 
