@@ -175,5 +175,49 @@ class IndexStaleTests(unittest.TestCase):
         self.assertTrue(immich.index_is_stale("yesterday", 6, self.NOW))
 
 
+class PagingTests(unittest.TestCase):
+    def _run(self, pages):
+        from unittest import mock
+        sent = []
+
+        def fake_post(url, key, body, retries=3):
+            sent.append(dict(body))
+            return {"assets": pages[len(sent) - 1]}
+
+        db = store.connect()
+        env = {"IMMICH_URL": "http://immich.local:2283", "IMMICH_API_KEY": "k"}
+        with mock.patch.object(immich, "_post", fake_post), mock.patch.dict(os.environ, env):
+            n = immich.refresh_index(db, log=lambda *_: None)
+        return n, sent
+
+    @staticmethod
+    def _a(i):
+        return {"id": f"a{i}", "originalFileName": f"IMG_{i}.JPG"}
+
+    def test_cursor_paging(self):
+        n, sent = self._run([
+            {"items": [self._a(1)], "nextCursor": "c2", "nextPage": None},
+            {"items": [self._a(2)], "nextCursor": None, "nextPage": None},
+        ])
+        self.assertEqual(n, 2)
+        self.assertEqual(sent[1].get("cursor"), "c2")
+        self.assertNotIn("page", sent[1])
+
+    def test_page_fallback(self):
+        n, sent = self._run([
+            {"items": [self._a(1)], "nextPage": "2"},
+            {"items": [self._a(2)], "nextPage": None},
+        ])
+        self.assertEqual(n, 2)
+        self.assertEqual(sent[1].get("page"), 2)
+
+    def test_repeated_page_aborts(self):
+        with self.assertRaises(immich.ImmichError):
+            self._run([
+                {"items": [self._a(1)], "nextCursor": "c"},
+                {"items": [self._a(1)], "nextCursor": "c"},
+            ])
+
+
 if __name__ == "__main__":
     unittest.main()

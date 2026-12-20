@@ -46,14 +46,20 @@ def _post(url, key, body, retries=3):
 
 
 def iter_pages(url, key, size=1000):
-    page = 1
-    while page:
-        body = {"page": page, "size": size, "withExif": True, "withDeleted": False}
+    """Cursor paging (Immich >= 3.2); falls back to page numbers for older servers."""
+    base = {"size": size, "withExif": True, "withDeleted": False}
+    body = dict(base, page=1)
+    while True:
         res = _post(f"{url}/api/search/metadata", key, body)
         assets = res.get("assets") or {}
         yield assets.get("items") or []
-        nxt = assets.get("nextPage")
-        page = int(nxt) if nxt else 0
+        cur, nxt = assets.get("nextCursor"), assets.get("nextPage")
+        if cur:
+            body = dict(base, cursor=cur)
+        elif nxt:
+            body = dict(base, page=int(nxt))
+        else:
+            return
 
 
 def index_age_hours(indexed_at, now=None):
@@ -79,6 +85,8 @@ def refresh_index(db, log=print):
     seen = set()
     n = 0
     for items in iter_pages(url, key):
+        if items and all(a["id"] in seen for a in items):
+            raise ImmichError("Immich returned an already-seen page; paging is not advancing")
         for a in items:
             store.add_asset(db, a)
             seen.add(a["id"])
