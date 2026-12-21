@@ -45,15 +45,30 @@ def _post(url, key, body, retries=3):
     raise ImmichError("unreachable")
 
 
-def iter_pages(url, key, size=1000):
-    page = 1
-    while page:
-        body = {"page": page, "size": size, "withExif": True, "withDeleted": False}
+PAGE_SIZE = 1000
+
+
+def iter_pages(url, key, size=PAGE_SIZE):
+    """Cursor paging (Immich >= 3.2); falls back to page numbers for older servers."""
+    base = {"size": size, "withExif": True, "withDeleted": False}
+    body = dict(base, page=1)
+    tokens = set()
+    while True:
         res = _post(f"{url}/api/search/metadata", key, body)
         assets = res.get("assets") or {}
-        yield assets.get("items") or []
-        nxt = assets.get("nextPage")
-        page = int(nxt) if nxt else 0
+        items = assets.get("items") or []
+        cur, nxt = assets.get("nextCursor"), assets.get("nextPage")
+        if not (cur or nxt):
+            yield items
+            return
+        if not items:
+            raise ImmichError("Immich returned an empty page with a continuation; paging is not advancing")
+        token = ("cursor", cur) if cur else ("page", int(nxt))
+        if token in tokens:
+            raise ImmichError("Immich repeated a page continuation; paging is not advancing")
+        tokens.add(token)
+        yield items
+        body = dict(base, cursor=cur) if cur else dict(base, page=int(nxt))
 
 
 def index_age_hours(indexed_at, now=None):
@@ -78,12 +93,19 @@ def refresh_index(db, log=print):
     url, key = _config()
     seen = set()
     n = 0
+    last = 0
     for items in iter_pages(url, key):
+        if items and all(a["id"] in seen for a in items):
+            raise ImmichError("Immich returned an already-seen page; paging is not advancing")
         for a in items:
             store.add_asset(db, a)
             seen.add(a["id"])
         n += len(items)
+        last = len(items)
         log(f"  indexed {n} Immich assets")
+    if last == PAGE_SIZE:
+        log(f"  WARNING: last page was full ({PAGE_SIZE}) with no continuation; "
+            "the index may be truncated if Immich changed its paging fields")
     stale = [r[0] for r in db.execute("SELECT id FROM immich") if r[0] not in seen]
     for i in range(0, len(stale), 500):
         chunk = stale[i:i + 500]

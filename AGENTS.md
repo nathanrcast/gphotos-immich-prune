@@ -33,13 +33,15 @@ CLI: `python3 -m gphotos_immich_prune {index,match,report}` (needs `IMMICH_URL`,
 - Google side runs in the browser (official Library API lost library-wide read in 2025 and has no delete).
 - State lives in IndexedDB (records, list cursor, info cursor, shared index, trash log), not localStorage.
 - Serial RPCs with 350-750 ms jitter; exponential backoff on 429/5xx; auth failure = re-read tokens, then pause for a tab reload.
-- Exact-checksum tier is off unless `--exact-checksum` (dedupKey == SHA-1 unverified).
+- Exact-checksum tier is off unless `--exact-checksum` (dedupKey == SHA-1, confirmed; see Traps).
 - Near-miss dates are reported only; `--date-tolerance` is the opt-in.
 - Batch info `EWgK9e` first; per-item `fDcn4b` fallback when it returns no fileName.
 
 ## Traps
 
-- Field positions, timestamp unit (ms) and tzOffset unit are ported from GPTK and unverified on a live account; the userscript normalises tz seconds to ms by magnitude. Probe output decides.
+- Field positions were ported from GPTK; a live Probe (Dec 2026) confirmed them: timestamp and tzOffset in ms, video duration in ms, ownership via `it[7]`, `sourceCode` filled for owned items, batch info `EWgK9e` carries fileName.
+- Shared-album item mediaKeys differ from library mediaKeys; only the dedupKey matches. Never drop the dedupKey from the shared index or the re-check.
+- dedupKey is the base64 SHA-1 Immich stores (confirmed on mobile-uploaded assets), so `--exact-checksum` is safe to use.
 - Album-item keys may differ from library mediaKeys, so the shared index stores both mediaKey and dedupKey.
 - Camera filenames repeat across years; filename alone never matches.
 - Immich `localDateTime` is wall-clock stored as UTC; compare against Google `timestamp + tzOffset`.

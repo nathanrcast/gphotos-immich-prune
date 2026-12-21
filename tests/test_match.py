@@ -175,5 +175,104 @@ class IndexStaleTests(unittest.TestCase):
         self.assertTrue(immich.index_is_stale("yesterday", 6, self.NOW))
 
 
+class DurationParsing(unittest.TestCase):
+    def test_v4_integer_milliseconds(self):
+        self.assertEqual(store.parse_duration_s(11369), 11.369)
+
+    def test_legacy_string(self):
+        self.assertAlmostEqual(store.parse_duration_s("0:00:11.369000"), 11.369)
+
+    def test_missing(self):
+        self.assertIsNone(store.parse_duration_s(None))
+
+
+class PagingTests(unittest.TestCase):
+    def _run(self, pages, db=None, logs=None):
+        from unittest import mock
+        sent = []
+
+        def fake_post(url, key, body, retries=3):
+            sent.append(dict(body))
+            return {"assets": pages[len(sent) - 1]}
+
+        db = db or store.connect()
+        log = logs.append if logs is not None else (lambda *_: None)
+        env = {"IMMICH_URL": "http://immich.local:2283", "IMMICH_API_KEY": "k"}
+        with mock.patch.object(immich, "_post", fake_post), mock.patch.dict(os.environ, env):
+            n = immich.refresh_index(db, log=log)
+        return n, sent
+
+    @staticmethod
+    def _a(i):
+        return {"id": f"a{i}", "originalFileName": f"IMG_{i}.JPG"}
+
+    def test_cursor_paging(self):
+        n, sent = self._run([
+            {"items": [self._a(1)], "nextCursor": "c2", "nextPage": None},
+            {"items": [self._a(2)], "nextCursor": None, "nextPage": None},
+        ])
+        self.assertEqual(n, 2)
+        self.assertEqual(sent[1].get("cursor"), "c2")
+        self.assertNotIn("page", sent[1])
+
+    def test_page_fallback(self):
+        n, sent = self._run([
+            {"items": [self._a(1)], "nextPage": "2"},
+            {"items": [self._a(2)], "nextPage": None},
+        ])
+        self.assertEqual(n, 2)
+        self.assertEqual(sent[1].get("page"), 2)
+
+    def test_repeated_page_aborts(self):
+        with self.assertRaises(immich.ImmichError):
+            self._run([
+                {"items": [self._a(1)], "nextCursor": "c"},
+                {"items": [self._a(1)], "nextCursor": "c"},
+            ])
+
+    def test_first_request_is_page_one(self):
+        _, sent = self._run([{"items": [self._a(1)]}])
+        self.assertEqual(sent[0].get("page"), 1)
+        self.assertNotIn("cursor", sent[0])
+
+    def test_absent_continuation_keys_end(self):
+        n, sent = self._run([{"items": [self._a(1)]}])
+        self.assertEqual((n, len(sent)), (1, 1))
+
+    def test_missing_assets_key(self):
+        from unittest import mock
+        db = store.connect()
+        env = {"IMMICH_URL": "http://immich.local:2283", "IMMICH_API_KEY": "k"}
+        with mock.patch.object(immich, "_post", lambda *a, **k: {}), \
+                mock.patch.dict(os.environ, env):
+            self.assertEqual(immich.refresh_index(db, log=lambda *_: None), 0)
+
+    def test_empty_page_with_cursor_aborts(self):
+        with self.assertRaises(immich.ImmichError):
+            self._run([{"items": [], "nextCursor": "c"}] * 3)
+
+    def test_repeated_cursor_with_new_items_aborts(self):
+        with self.assertRaises(immich.ImmichError):
+            self._run([
+                {"items": [self._a(1)], "nextCursor": "c"},
+                {"items": [self._a(2)], "nextCursor": "c"},
+                {"items": [self._a(3)], "nextCursor": None},
+            ])
+
+    def test_full_final_page_warns(self):
+        from unittest import mock
+        logs = []
+        with mock.patch.object(immich, "PAGE_SIZE", 2):
+            self._run([{"items": [self._a(1), self._a(2)]}], logs=logs)
+        self.assertTrue(any("WARNING" in m for m in logs))
+
+    def test_stale_rows_dropped(self):
+        db = store.connect()
+        self._run([{"items": [self._a(1), self._a(2)]}], db=db)
+        self._run([{"items": [self._a(2)]}], db=db)
+        ids = [r[0] for r in db.execute("SELECT id FROM immich")]
+        self.assertEqual(ids, ["a2"])
+
+
 if __name__ == "__main__":
     unittest.main()
