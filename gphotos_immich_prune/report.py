@@ -6,6 +6,8 @@ import random
 import time
 from collections import Counter, defaultdict
 
+from . import match
+
 GB = 1024 ** 3
 FIELDS = ["year", "decision", "reason", "tier", "file_name", "media_key", "dedup_key",
           "size", "takes_up_space", "immich_id", "note"]
@@ -80,6 +82,7 @@ def write_plan(decisions, records, account, scope, outdir):
                       "timestamp": r.get("timestamp"), "year": d.year})
     plan = {
         "version": 1,
+        "kind": "trash",
         "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "createdMs": int(time.time() * 1000),
         "account": account,
@@ -92,3 +95,45 @@ def write_plan(decisions, records, account, scope, outdir):
     with open(path, "w") as fh:
         json.dump(plan, fh, indent=1)
     return path
+
+
+def write_missing(missing, account, scope, outdir):
+    """Write download-plan.json (key `downloads`, never `items`) and missing.csv; return (path, table)."""
+    rows = sorted(missing, key=lambda r: (r.get("timestamp") is None, r.get("timestamp") or 0))
+    downloads = [{"mediaKey": r.get("mediaKey"), "dedupKey": r.get("dedupKey"), "fileName": r.get("fileName"),
+                  "size": r.get("size"), "timestamp": r.get("timestamp"), "year": match.year_of(r)} for r in rows]
+    total = sum(d["size"] or 0 for d in downloads)
+    plan = {
+        "version": 1,
+        "kind": "download",
+        "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "createdMs": int(time.time() * 1000),
+        "account": account,
+        "scope": scope,
+        "count": len(downloads),
+        "totalBytes": total,
+        "downloads": downloads,
+    }
+    path = os.path.join(outdir, "download-plan.json")
+    with open(path, "w") as fh:
+        json.dump(plan, fh, indent=1)
+
+    by_month = defaultdict(lambda: [0, 0])
+    by_year = defaultdict(lambda: [0, 0])
+    for r in rows:
+        lm = match.local_ms(r)
+        y = match.year_of(r)
+        month = f"{y:04d}-{time.strftime('%m', time.gmtime(lm / 1000))}" if lm is not None else "none"
+        for tab, k in ((by_month, (y, month)), (by_year, y)):
+            tab[k][0] += 1
+            tab[k][1] += r.get("size") or 0
+    with open(os.path.join(outdir, "missing.csv"), "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["year", "month", "items", "bytes"])
+        for (y, m), (n, b) in sorted(by_month.items()):
+            w.writerow([y, m, n, b])
+    lines = [f"{'year':>6}  {'items':>8}  {'GB':>8}"]
+    for y, (n, b) in sorted(by_year.items()):
+        lines.append(f"{(y or 'none')!s:>6}  {n:>8}  {b / GB:>8.2f}")
+    lines.append(f"{'total':>6}  {len(downloads):>8}  {total / GB:>8.2f}")
+    return path, "\n".join(lines)

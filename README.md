@@ -135,6 +135,18 @@ total  1842   1512        12        103            61        154      7.84     0
 
 Each batch (at most 25) is re-checked live first; anything now in a shared album, not owned, renamed or with a changed key is skipped. A `trash-log.json` with every trashed key is downloaded (also via **Download log**). Saved progress is tied to one Google account: to use a second account in the same browser, press **Reset saved progress** first. Plans older than 7 days, or made for a different Google account, are refused — re-export and re-match instead.
 
+## Download what only Google has
+
+To backfill items Immich lacks, build a download plan and let Google build zips:
+
+```bash
+python3 -m gphotos_immich_prune missing google-inventory-2015.json --year 2015 --out out/2015
+```
+
+This writes `download-plan.json` (items under a `downloads` key, `"kind": "download"`; the trash loader refuses it) and `missing.csv`, and prints a per-year table. It is deliberately inclusive: an item counts as already in Immich only if its checksum or a same-name asset within a day matches, and by default only items you own are listed. Downloading extra is harmless; your importer should skip what Immich already has.
+
+In the overlay, run **Probe** first and check `downloadZip` in `probe.json` (token ok, file name, URL present). Then pick the plan under **Download plan**, set the zip size (GB), enter a small *first N zips only (pilot)*, and press **Start download**. Zips are built by Google, polled until ready, and land in the browser's download folder one at a time (30 s apart); allow multiple downloads for photos.google.com. Progress resumes after Stop or reload, and `download-log.json` records each zip. Import the zips with your own importer. Download only creates a zip; nothing in Google changes.
+
 ## Large libraries, year by year
 
 Libraries going back 15+ years with tens of thousands of items work best one year at a time:
