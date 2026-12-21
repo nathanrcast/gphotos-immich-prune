@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         gphotos-immich-prune
 // @namespace    https://github.com/nathanrcast/gphotos-immich-prune
-// @version      0.2.0
-// @description  Export a Google Photos inventory, then move Immich-verified items to Google Trash. Read-only except "Trash from plan".
+// @version      0.3.0
+// @description  Export a Google Photos inventory, then move Immich-verified items to Google Trash. Trash from plan is the only action that changes Google; Download from plan only asks Google to build zips.
 // @license      MIT
 // @homepageURL  https://github.com/nathanrcast/gphotos-immich-prune
 // @downloadURL  https://raw.githubusercontent.com/nathanrcast/gphotos-immich-prune/main/userscript/gphotos-immich-prune.user.js
@@ -29,6 +29,11 @@
   const BACKOFF_BASE_MS = 2000;
   const BACKOFF_CAP_MS = 120000;
   const SHARED_MAX_AGE_MS = 3600 * 1000;
+  const DL_POLL_MS = 10000;
+  const DL_GIVE_UP_MS = 15 * 60 * 1000;
+  const DL_GAP_MS = 30000;
+  const DL_MAX_ITEMS = 500;
+  const DL_UNKNOWN_SIZE = 5 * 1024 * 1024;
   const TRASH_ACTION = 1; // XwAOJf action 1 = move to Trash. Nothing else is ever sent.
 
   // ---------- utils ----------
@@ -195,6 +200,11 @@
     bulkInfo: (keys) => rpc('EWgK9e', [[[keys.map((k) => [k])], [[null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, [], null, null, null, null, null, null, null, null, null, null, []]]]])
       .then((d) => { const r = d && d[0] && d[0][1]; return { raw: r, items: parseBulkInfo(r) }; }),
     itemExt: (key) => rpc('fDcn4b', [key, 1, null, null, 1]).then((d) => ({ raw: d, ...parseItemExt(d) })),
+    zipToken: (mediaKeys) => rpc('yCLA7', [mediaKeys.map((k) => [k])]).then((d) => ({ raw: d, token: typeof (d && d[0]) === 'string' ? d[0] : null })),
+    zipStatus: (token) => rpc('dnv2s', [[token]]).then((d) => {
+      const f = d && d[0] && d[0][0] && d[0][0][0] && d[0][0][0][2] && d[0][0][0][2][0];
+      return { fileName: f && f[0], downloadUrl: f && f[1], downloadSize: f && f[2] };
+    }),
     trash: (dedupKeys) => rpc('XwAOJf', [null, TRASH_ACTION, dedupKeys, 3]),
   };
 
@@ -506,6 +516,20 @@
       else log('shared-album key matching verified on the sampled items');
       return res;
     });
+    await step('downloadZip', async () => {
+      const two = items.filter((i) => i.mediaKey).slice(0, 5);
+      const sizes = [];
+      for (const i of two) { const x = await api.itemExt(i.mediaKey); sizes.push({ mediaKey: i.mediaKey, size: x.size ?? Infinity }); }
+      const pick2 = sizes.sort((a, b) => a.size - b.size).slice(0, 2).map((x) => x.mediaKey);
+      if (!pick2.length) return 'no library items to test with';
+      const tk = await api.zipToken(pick2);
+      const res = { tokenOk: !!tk.token, fileName: null, downloadUrlPresent: false, downloadSize: null };
+      if (!tk.token) return res;
+      const z = await pollZip(tk.token, 120000);
+      if (z) { res.fileName = z.fileName || null; res.downloadUrlPresent = !!z.downloadUrl; res.downloadSize = z.downloadSize ?? null; }
+      else res.note = 'no download URL within 2 minutes';
+      return res;
+    });
     await step('F2A0H', async () => { const p = await api.links(null); return { raw: p.raw, parsed: p.items.slice(0, 5) }; });
     console.log('[gphotos-immich-prune] probe', out);
     download('probe.json', out);
@@ -520,7 +544,7 @@
     const p = JSON.parse(await file.text());
     const t = readTokens();
     await ensureAccount(t);
-    if (!p || p.version !== 1 || !Array.isArray(p.items) || !p.account || !p.createdMs) throw new Error('not a valid plan.json');
+    if (!p || p.version !== 1 || (p.kind !== undefined && p.kind !== 'trash') || !Array.isArray(p.items) || !p.account || !p.createdMs) throw new Error('not a valid plan.json');
     if (nowMs() - p.createdMs > PLAN_MAX_AGE_MS) throw new Error('plan is older than 7 days; run `match` again');
     if (p.account !== t.account) throw new Error('plan is for a different Google account; refusing');
     plan = p;
@@ -597,6 +621,88 @@
     download('trash-log.json', { version: VERSION, account: plan ? plan.account : null, planHash: plan ? plan.inventoryHash : null, entries: await idbAll('trashlog') });
   }
 
+  // ---------- download from plan (creates Google zips; changes nothing in the library) ----------
+  let dlPlan = null;
+  async function loadDownloadPlan(file) {
+    dlPlan = null;
+    const p = JSON.parse(await file.text());
+    const t = readTokens();
+    await ensureAccount(t);
+    if (!p || p.version !== 1 || p.kind !== 'download' || !Array.isArray(p.downloads) || !p.account || !p.createdMs) throw new Error('not a valid download-plan.json');
+    if (p.account !== t.account) throw new Error('plan is for a different Google account; refusing');
+    dlPlan = p;
+    const age = Math.round((nowMs() - p.createdMs) / 3600000);
+    const gb = (p.downloads.reduce((a, i) => a + (i.size || 0), 0) / 1024 ** 3).toFixed(2);
+    log(`download plan loaded: ${p.downloads.length} items, ${gb} GB, plan is ${age} h old, ${chunkPlan(p.downloads, dlZipBytes()).length} zip(s) at the current size`);
+  }
+  const dlZipBytes = () => Math.max(0.05, parseFloat(ui.zipGB.value) || 2) * 1024 ** 3;
+  function chunkPlan(items, maxBytes) {
+    const chunks = [];
+    let cur = [], bytes = 0;
+    for (const it of items) {
+      const sz = it.size == null ? DL_UNKNOWN_SIZE : it.size;
+      if (cur.length && (bytes + sz > maxBytes || cur.length >= DL_MAX_ITEMS)) { chunks.push(cur); cur = []; bytes = 0; }
+      cur.push(it); bytes += sz;
+    }
+    if (cur.length) chunks.push(cur);
+    return chunks;
+  }
+  async function interruptibleSleep(ms) {
+    const end = nowMs() + ms;
+    while (nowMs() < end) { checkStop(); await sleep(Math.min(500, Math.max(0, end - nowMs()))); }
+  }
+  async function pollZip(token, giveUpMs) {
+    const end = nowMs() + giveUpMs;
+    for (;;) {
+      const z = await api.zipStatus(token);
+      if (z.downloadUrl) return z;
+      if (nowMs() >= end) return null;
+      await interruptibleSleep(DL_POLL_MS);
+    }
+  }
+  async function doDownloadPlan() {
+    if (!dlPlan) throw new Error('load a download plan first');
+    const t = readTokens();
+    await ensureAccount(t);
+    if (t.account !== dlPlan.account) throw new Error('account changed since the plan was loaded');
+    const chunks = chunkPlan(dlPlan.downloads, dlZipBytes());
+    const pilot = parseInt(ui.dlFirstN.value, 10);
+    const last = pilot > 0 ? Math.min(pilot, chunks.length) : chunks.length;
+    const mk = `dl:${dlPlan.createdMs}`;
+    const prog = (await metaGet(mk)) || { done: [] };
+    const doneSet = new Set(prog.done);
+    const entries = [];
+    log(`downloading ${last} of ${chunks.length} zip(s); ${doneSet.size} already done. Download only creates a zip; nothing in Google changes.`);
+    try {
+      let started = false;
+      for (let i = 0; i < last; i++) {
+        checkStop();
+        if (doneSet.has(i)) continue;
+        if (started) { log(`waiting ${DL_GAP_MS / 1000}s before the next zip`); await interruptibleSleep(DL_GAP_MS); }
+        started = true;
+        const keys = chunks[i].map((x) => x.mediaKey);
+        const e = { chunk: i, mediaKeys: keys, fileName: null, size: null, status: 'pending' };
+        entries.push(e);
+        setStatus(`download: zip ${i + 1}/${chunks.length}, ${keys.length} items`);
+        const tk = await api.zipToken(keys);
+        if (!tk.token) { e.status = 'no token'; log(`zip ${i + 1}/${chunks.length}: Google returned no token; skipped`); continue; }
+        const z = await pollZip(tk.token, DL_GIVE_UP_MS);
+        if (!z) { e.status = 'timeout'; log(`zip ${i + 1}/${chunks.length}: not ready after 15 min; left not-done, continuing`); continue; }
+        e.fileName = z.fileName || null; e.size = z.downloadSize ?? null;
+        const a = document.createElement('a');
+        a.href = z.downloadUrl;
+        document.body.appendChild(a); a.click(); a.remove();
+        e.status = 'triggered';
+        doneSet.add(i);
+        await metaSet(mk, { done: [...doneSet] });
+        log(`zip ${i + 1}/${chunks.length}: ${keys.length} items, ${e.fileName || '?'} (${e.size != null ? (e.size / 1024 ** 3).toFixed(2) + ' GB' : 'size unknown'}); download triggered`);
+      }
+    } finally {
+      if (entries.length) download('download-log.json', { version: VERSION, planCreatedMs: dlPlan.createdMs, account: dlPlan.account, chunks: entries });
+    }
+    log('download run finished. Check the browser download folder; import the zips with your own importer.');
+  }
+
   // ---------- download ----------
   function download(name, obj) {
     const url = URL.createObjectURL(new Blob([JSON.stringify(obj, null, 1)], { type: 'application/json' }));
@@ -656,6 +762,10 @@
     ui.file = el('input', { type: 'file', accept: '.json' });
     ui.file.onchange = () => ui.file.files[0] && loadPlan(ui.file.files[0]).catch((e) => { plan = null; log(`plan refused: ${e.message}`); });
     ui.firstN = input('first N only (pilot)', 110);
+    ui.dlFile = el('input', { type: 'file', accept: '.json' });
+    ui.dlFile.onchange = () => ui.dlFile.files[0] && loadDownloadPlan(ui.dlFile.files[0]).catch((e) => { dlPlan = null; log(`download plan refused: ${e.message}`); });
+    ui.zipGB = input('zip size GB', 60); ui.zipGB.value = '2';
+    ui.dlFirstN = input('first N zips only (pilot)', 130);
     ui.confirm = input('type count to confirm', 120); ui.confirm.disabled = true;
     body.append(
       el('div', {}, 'Scope (blank = all): ', ui.year, ui.from, ui.to),
@@ -664,10 +774,12 @@
         btn('Reset saved progress', async () => { if (!busy && confirm('Delete all saved export/trash progress in this browser?')) { for (const s of ['records', 'shared', 'meta', 'trashlog']) await idbClear(s); log('saved progress cleared'); } }, false)),
       el('div', { style: 'margin-top:6px' }, 'Trash plan: ', ui.file),
       el('div', {}, ui.firstN, ui.confirm, btn('Start trash', () => run(doTrash)), btn('Download log', () => downloadTrashLog(), false)),
+      el('div', { style: 'margin-top:6px' }, 'Download plan: ', ui.dlFile),
+      el('div', {}, 'zip GB ', ui.zipGB, ui.dlFirstN, btn('Start download', () => run(doDownloadPlan))),
       ui.status, ui.log);
     ui.root.append(head, body);
     document.body.append(ui.root);
-    log('ready. Probe is read-only; Export is read-only; only "Start trash" changes anything (moves to Trash).');
+    log('ready. Probe and Export are read-only; Download only creates a zip; "Start trash" is the only action that changes Google (moves to Trash).');
   }
 
   buildUI();

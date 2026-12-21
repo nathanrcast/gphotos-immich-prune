@@ -44,8 +44,7 @@ def cmd_index(args):
     print(f"Immich index: {n} assets in {args.db}")
 
 
-def cmd_match(args):
-    db = _open(args.db)
+def _ensure_index(db, args):
     indexed_at = store.get_meta(db, "immich_indexed_at")
     if args.refresh_index:
         why = "forced by --refresh-index"
@@ -62,7 +61,10 @@ def cmd_match(args):
         print(f"Immich index refreshed ({why}); indexed at {indexed_at}")
     else:
         print(f"Immich index reused: indexed at {indexed_at}, {immich.index_age_hours(indexed_at):.1f} h old")
-    records, account = _load_inventories(args.inventory)
+    return indexed_at
+
+
+def _scope_filter(records, args):
     scope = {}
     if args.year:
         records = [r for r in records if match.year_of(r) == args.year]
@@ -75,6 +77,14 @@ def cmd_match(args):
         scope = {"from": args.date_from, "to": args.date_to}
     if not records:
         raise SystemExit("no inventory records in scope")
+    return records, scope
+
+
+def cmd_match(args):
+    db = _open(args.db)
+    indexed_at = _ensure_index(db, args)
+    records, account = _load_inventories(args.inventory)
+    records, scope = _scope_filter(records, args)
     opts = match.Options(
         date_tolerance_ms=match.parse_tolerance(args.date_tolerance) if args.date_tolerance else 0,
         exact_checksum=args.exact_checksum, only_quota=args.only_quota,
@@ -89,6 +99,21 @@ def cmd_match(args):
     print(report.write_outputs(decisions, args.out, header))
     path = report.write_plan(decisions, records, account, scope, args.out)
     print(f"plan: {path}  (load it in the userscript to trash; review report.csv and sample.csv first)")
+
+
+def cmd_missing(args):
+    db = _open(args.db)
+    _ensure_index(db, args)
+    records, account = _load_inventories(args.inventory)
+    records, scope = _scope_filter(records, args)
+    if not args.include_not_owned:
+        records = [r for r in records if r.get("isOwned") is True]
+    missing = [r for r in records if not match.in_immich(db, r)]
+    os.makedirs(args.out, exist_ok=True)
+    path, text = report.write_missing(missing, account, scope, args.out)
+    print(f"Google items in scope: {len(records)}  missing from Immich: {len(missing)}")
+    print(text)
+    print(f"plan: {path}  (download plan only: the userscript's \"Download from plan\" reads it; it cannot trash)")
 
 
 def cmd_report(args):
@@ -126,6 +151,19 @@ def build_parser():
                    help="re-page Immich automatically when the cached index is older than this (default %(default)s)")
     s.add_argument("--out", default=".", help="output directory (default: current)")
     s.set_defaults(fn=cmd_match)
+
+    s = sub.add_parser("missing", help="list Google items Immich lacks; write download-plan.json and missing.csv")
+    s.add_argument("inventory", nargs="+", help="google-inventory JSON file(s) from the userscript")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--year", type=int, help="only items whose local capture year is this")
+    g.add_argument("--from", dest="date_from", help="YYYY-MM-DD (inclusive)")
+    s.add_argument("--to", dest="date_to", help="YYYY-MM-DD (inclusive); with --from")
+    s.add_argument("--include-not-owned", action="store_true", help="also include items not owned by this account")
+    s.add_argument("--refresh-index", action="store_true", help="re-page Immich before matching")
+    s.add_argument("--max-index-age", type=float, default=6.0, metavar="HOURS",
+                   help="re-page Immich automatically when the cached index is older than this (default %(default)s)")
+    s.add_argument("--out", default=".", help="output directory (default: current)")
+    s.set_defaults(fn=cmd_missing)
 
     s = sub.add_parser("report", help="re-render summary/report/sample from the last match")
     s.add_argument("--year", type=int)

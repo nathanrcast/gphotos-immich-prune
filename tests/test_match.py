@@ -128,6 +128,59 @@ class Matching(unittest.TestCase):
         self.assertEqual((d.decision, d.tier), ("trash", "exact"))
 
 
+class InImmich(unittest.TestCase):
+    def _db(self, *assets):
+        db = store.connect()
+        for a in assets:
+            store.add_asset(db, a)
+        return db
+
+    def test_checksum_hit(self):
+        digest = hashlib.sha1(b"y").digest()
+        a = asset(originalFileName="zzz.jpg", checksum=base64.b64encode(digest).decode())
+        r = rec(dedupKey=base64.urlsafe_b64encode(digest).decode().rstrip("="), fileName="nope.jpg")
+        self.assertEqual(match.in_immich(self._db(a), r), "checksum")
+
+    def test_same_name_within_a_day_dims_differ(self):
+        a = asset(exif={"exifImageWidth": 100, "exifImageHeight": 50})
+        r = rec(timestamp=T + 3_600_000)
+        self.assertEqual(match.in_immich(self._db(a), r), "name_time")
+
+    def test_same_name_two_days_apart_missing(self):
+        self.assertEqual(match.in_immich(self._db(asset()), rec(timestamp=T + 2 * 86_400_000)), "")
+
+    def test_different_name_same_time_missing(self):
+        self.assertEqual(match.in_immich(self._db(asset()), rec(fileName="OTHER.JPG")), "")
+
+    def test_trashed_asset_missing(self):
+        self.assertEqual(match.in_immich(self._db(asset(isTrashed=True)), rec()), "")
+
+    def test_no_filename_no_checksum_missing(self):
+        self.assertEqual(match.in_immich(self._db(asset()), rec(fileName=None, dedupKey=None)), "")
+
+
+class DownloadPlan(unittest.TestCase):
+    def test_download_plan_has_no_items_key(self):
+        import json
+        import tempfile
+        from gphotos_immich_prune import report
+        with tempfile.TemporaryDirectory() as d:
+            path, table = report.write_missing([rec(), rec(mediaKey="m2", timestamp=T - 5)], "acct", {}, d)
+            plan = json.load(open(path))
+            self.assertNotIn("items", plan)
+            self.assertEqual(plan["kind"], "download")
+            self.assertEqual([x["mediaKey"] for x in plan["downloads"]], ["m2", "m1"])
+            self.assertTrue(os.path.exists(os.path.join(d, "missing.csv")))
+
+    def test_trash_plan_kind(self):
+        import json
+        import tempfile
+        from gphotos_immich_prune import report
+        with tempfile.TemporaryDirectory() as d:
+            path = report.write_plan([], [], "acct", {}, d)
+            self.assertEqual(json.load(open(path))["kind"], "trash")
+
+
 class NearMissAndQuota(unittest.TestCase):
     NEAR = "2020-09-13T20:00:00.000Z"
 

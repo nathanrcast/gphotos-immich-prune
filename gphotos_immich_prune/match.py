@@ -122,6 +122,17 @@ def _exact_candidates(db, rec):
     return _rows(db, "SELECT * FROM immich WHERE checksum=? AND trashed=0 AND offline=0", (raw,))
 
 
+def in_immich(db, rec):
+    """Inclusive presence test for `missing`: 'checksum', 'name_time' or '' (not in Immich)."""
+    if _exact_candidates(db, rec):
+        return "checksum"
+    for row in _candidates(db, rec):
+        d = _dt(rec, row)
+        if d is not None and d <= NEAR_MISS_MS:
+            return "name_time"
+    return ""
+
+
 def _base(rec, decision, reason, tier="", immich_id="", note=""):
     return Decision(
         media_key=rec.get("mediaKey", ""), dedup_key=rec.get("dedupKey", ""),
