@@ -290,6 +290,7 @@ Everything runs locally. The userscript talks only to photos.google.com in your 
 - Undocumented Google endpoints: field positions and units come from Google Photos Toolkit and may drift. Probe exists to catch that.
 - Archived and locked-folder items aren't treated specially beyond the rules above; the Locked Folder isn't visible to the web app at all.
 - Items only in someone else's shared album aren't in your library and can't be trashed by you anyway.
+- **Phone copies go too.** Google syncs deletions to devices with Google Photos backup turned on, so trashing a backed-up phone photo usually removes it from the phone as well. That's fine if Immich is your copy; if you want to keep the phone copies, turn off backup on every phone first and pilot one item.
 - No restore command; use Google Photos → Trash.
 - Zips contain what Google stores. For Storage-saver uploads that is Google's compressed copy, not your original.
 - A zip is marked done once its download starts. If the browser download then fails, retry that zip by making a new plan with `missing`.
