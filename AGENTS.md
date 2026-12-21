@@ -33,7 +33,7 @@ CLI: `python3 -m gphotos_immich_prune {index,match,report}` (needs `IMMICH_URL`,
 - Google side runs in the browser (official Library API lost library-wide read in 2025 and has no delete).
 - State lives in IndexedDB (records, list cursor, info cursor, shared index, trash log), not localStorage.
 - Serial RPCs with 350-750 ms jitter; exponential backoff on 429/5xx; auth failure = re-read tokens, then pause for a tab reload.
-- Exact-checksum tier is off unless `--exact-checksum` (dedupKey == SHA-1 unverified).
+- Exact-checksum tier is off unless `--exact-checksum` (dedupKey == SHA-1, confirmed; see Traps).
 - Near-miss dates are reported only; `--date-tolerance` is the opt-in.
 - Batch info `EWgK9e` first; per-item `fDcn4b` fallback when it returns no fileName.
 

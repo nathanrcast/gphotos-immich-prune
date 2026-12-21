@@ -187,7 +187,7 @@ class DurationParsing(unittest.TestCase):
 
 
 class PagingTests(unittest.TestCase):
-    def _run(self, pages):
+    def _run(self, pages, db=None, logs=None):
         from unittest import mock
         sent = []
 
@@ -195,10 +195,11 @@ class PagingTests(unittest.TestCase):
             sent.append(dict(body))
             return {"assets": pages[len(sent) - 1]}
 
-        db = store.connect()
+        db = db or store.connect()
+        log = logs.append if logs is not None else (lambda *_: None)
         env = {"IMMICH_URL": "http://immich.local:2283", "IMMICH_API_KEY": "k"}
         with mock.patch.object(immich, "_post", fake_post), mock.patch.dict(os.environ, env):
-            n = immich.refresh_index(db, log=lambda *_: None)
+            n = immich.refresh_index(db, log=log)
         return n, sent
 
     @staticmethod
@@ -228,6 +229,49 @@ class PagingTests(unittest.TestCase):
                 {"items": [self._a(1)], "nextCursor": "c"},
                 {"items": [self._a(1)], "nextCursor": "c"},
             ])
+
+    def test_first_request_is_page_one(self):
+        _, sent = self._run([{"items": [self._a(1)]}])
+        self.assertEqual(sent[0].get("page"), 1)
+        self.assertNotIn("cursor", sent[0])
+
+    def test_absent_continuation_keys_end(self):
+        n, sent = self._run([{"items": [self._a(1)]}])
+        self.assertEqual((n, len(sent)), (1, 1))
+
+    def test_missing_assets_key(self):
+        from unittest import mock
+        db = store.connect()
+        env = {"IMMICH_URL": "http://immich.local:2283", "IMMICH_API_KEY": "k"}
+        with mock.patch.object(immich, "_post", lambda *a, **k: {}), \
+                mock.patch.dict(os.environ, env):
+            self.assertEqual(immich.refresh_index(db, log=lambda *_: None), 0)
+
+    def test_empty_page_with_cursor_aborts(self):
+        with self.assertRaises(immich.ImmichError):
+            self._run([{"items": [], "nextCursor": "c"}] * 3)
+
+    def test_repeated_cursor_with_new_items_aborts(self):
+        with self.assertRaises(immich.ImmichError):
+            self._run([
+                {"items": [self._a(1)], "nextCursor": "c"},
+                {"items": [self._a(2)], "nextCursor": "c"},
+                {"items": [self._a(3)], "nextCursor": None},
+            ])
+
+    def test_full_final_page_warns(self):
+        from unittest import mock
+        logs = []
+        with mock.patch.object(immich, "PAGE_SIZE", 2):
+            self._run([{"items": [self._a(1), self._a(2)]}], logs=logs)
+        self.assertTrue(any("WARNING" in m for m in logs))
+
+    def test_stale_rows_dropped(self):
+        db = store.connect()
+        self._run([{"items": [self._a(1), self._a(2)]}], db=db)
+        self._run([{"items": [self._a(2)]}], db=db)
+        ids = [r[0] for r in db.execute("SELECT id FROM immich")]
+        self.assertEqual(ids, ["a2"])
 
 
 if __name__ == "__main__":
