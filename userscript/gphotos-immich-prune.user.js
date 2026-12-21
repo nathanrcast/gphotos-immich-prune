@@ -689,9 +689,11 @@
         const z = await pollZip(tk.token, DL_GIVE_UP_MS);
         if (!z) { e.status = 'timeout'; log(`zip ${i + 1}/${chunks.length}: not ready after 15 min; left not-done, continuing`); continue; }
         e.fileName = z.fileName || null; e.size = z.downloadSize ?? null;
-        const a = document.createElement('a');
-        a.href = z.downloadUrl;
-        document.body.appendChild(a); a.click(); a.remove();
+        const fr = document.createElement('iframe');
+        fr.style.display = 'none';
+        fr.src = z.downloadUrl;
+        document.body.appendChild(fr);
+        setTimeout(() => fr.remove(), 10 * 60 * 1000);
         e.status = 'triggered';
         doneSet.add(i);
         await metaSet(mk, { done: [...doneSet] });
