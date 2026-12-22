@@ -167,12 +167,14 @@ def cached(prof, key):
         raise CacheError(f"the cache of profile {prof.name} can't be read: {e}") from None
 
 
-def resolve_user(prof, ask):
+def resolve_user(prof, ask, failed=None):
     """(id, name) of the Immich user the profile's key has now, or None if it can't be told."""
     try:
         key = prof.key()
         return ask(prof.immich_url, key) if key else None
-    except (immich.ImmichError, ValueError, OSError):
+    except (immich.ImmichError, ValueError, OSError) as e:
+        if failed:
+            failed(e)
         return None
 
 
@@ -214,8 +216,9 @@ def check_shared_user(prof, user, everyone, seen, needed, note):
     `user` is (id, name) of `prof`; `seen` holds the users of keys read in this run, and the caches add what
     earlier runs bound. The server is left out on purpose: one server can be reached by two addresses.
 
-    A cache that can't be read is an error for a profile the run accepts (`needed`) or one linked to `prof`;
-    for any other it only gets a `note`.
+    A cache that can't be read is an error for a profile the run accepts (`needed`) or one linked to `prof`, and
+    for any other while `prof` is unbound and that profile's key told nothing: the cache is then the only way to
+    catch a wrong key. Otherwise it only gets a `note`.
     """
     if not user or not user[0]:
         return
@@ -230,7 +233,7 @@ def check_shared_user(prof, user, everyone, seen, needed, note):
         try:
             bound = cached_user(other)
         except CacheError as e:
-            if other.name in needed or other.name in same:
+            if other.name in needed or other.name in same or not (seen.get(other.name) or cached_user(prof)):
                 raise
             note(f"{prof.name} couldn't be compared with {other.name}: {e}")
             bound = None

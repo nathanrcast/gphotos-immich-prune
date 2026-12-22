@@ -5,6 +5,7 @@ import http.server
 import io
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -293,9 +294,9 @@ class Selection(Case):
         self.assert_refused("inv.json is not from", "albums", "albums.json", "--inventory", "inv.json",
                             "--profile", "alice")
 
-    def test_without_profile_the_ini_is_ignored(self):
+    def test_without_profile_an_unlisted_account_is_unchanged(self):
         self.env = {"IMMICH_URL": URL, "IMMICH_API_KEY": "alice-secret"}
-        self.ini("not an ini")
+        self.inventory([rec()], "dave@example.com")
         self.assertEqual(self.cli("match", "inv.json"), 0, self.stderr)
         self.assertEqual(json.loads(self.read("plan.json"))["items"], [])
         self.assertTrue(os.path.exists(".cache/prune.db"))
@@ -484,6 +485,8 @@ class OtherAccounts(Case):
 
     def test_missing_counts_only_accepted_copies(self):
         downloads = lambda: len(json.loads(self.read("out/alice/download-plan.json"))["downloads"])
+        self.assertEqual(self.cli("index", "--profile", "alice"), 0, self.stderr)
+        self.api.calls = []
         self.assertEqual(self.cli("missing", "inv.json", "--profile", "alice"), 0, self.stderr)
         self.assertEqual(downloads(), 1)
         self.assertNotIn("bob-secret", [k for _, k in self.api.calls])
@@ -493,6 +496,8 @@ class OtherAccounts(Case):
 
     def test_albums_use_own_assets_only(self):
         self.accept()
+        self.assertEqual(self.cli("index", "--profile", "alice"), 0, self.stderr)
+        self.api.calls = []
         self.write("albums.json", {"kind": "albums", "account": GOOGLE, "albums": [
             {"mediaKey": "g1", "title": "Trip", "isShared": False, "complete": True, "items": [rec()]}]})
         self.assertEqual(self.cli("albums", "albums.json", "--profile", "alice"), 0, self.stderr)
@@ -652,12 +657,13 @@ class SameImmichUser(Case):
         self.assert_refused(self.REFUSAL)
 
     def test_first_binding_names_the_user_once(self):
-        self.wrong_key()
+        self.env = {"IMMICH_API_KEY_ALICE": "bob-secret"}
         line = "profile alice is now bound to Immich user Bob (user bob-id)"
         self.assertEqual(self.cli("index", "--profile", "alice"), 0, self.stderr)
         self.assertIn(line, self.stdout)
         self.assertEqual(self.cli("index", "--profile", "alice"), 0, self.stderr)
         self.assertNotIn("now bound", self.stdout)
+        self.env = {**ENV, "IMMICH_API_KEY_ALICE": "bob-secret"}
         self.assert_refused(self.REFUSAL)
 
     def test_match_announces_its_binding(self):
@@ -733,6 +739,7 @@ class SameImmichUser(Case):
 
     def test_a_declaration_about_an_unknown_user_carries_on(self):
         self.declare()
+        del self.env["IMMICH_API_KEY_BOB"]
         self.assertEqual(self.cli("missing", "inv.json", "--profile", "alice"), 0, self.stderr)
         self.assertEqual(self.bound(), "alice-id")
 
@@ -770,7 +777,7 @@ class DeleteAdvice(Case):
         self.assert_no_delete_advice(self.stdout)
 
     def test_wrong_cache_of_another_profile(self):
-        self.env["IMMICH_API_KEY_ALICE"] = "bob-secret"
+        self.env = {"IMMICH_API_KEY_ALICE": "bob-secret"}  # Bob's own key unset, or this is refused at once
         self.assertEqual(self.cli("index", "--profile", "alice"), 0, self.stderr)
         self.env = dict(ENV)
         self.inventory([rec()], "bob@example.com", "bob.json")
@@ -902,6 +909,170 @@ class OneLookupPerRun(Case):
         self.assertIn("status: ok", alice)
         self.assertIn("timed out", bob)
         self.assertIn("status: UNUSABLE", bob)
+
+
+class FirstUse(Case):
+    """Before a profile is bound, nothing but the other keys can show that its own key is the wrong one."""
+
+    REFUSAL = SameImmichUser.REFUSAL
+    UNREADABLE = UnreadableCache.UNREADABLE
+    broken = UnreadableCache.broken
+    COMMANDS = (("match", "inv.json"), ("missing", "inv.json"), ("albums", "a.json", "--apply"), ("index",))
+
+    def setUp(self):
+        super().setUp()
+        self.api.give("bob-secret")
+        self.write("a.json", {"kind": "albums", "account": GOOGLE, "albums": [
+            {"mediaKey": "g1", "title": "Trip", "isShared": False, "complete": True, "items": [rec()]}]})
+        self.writes = []
+
+    def fake(self, method, url, key, *a, **kw):
+        if method in ("PUT", "POST") and "/api/albums" in url:
+            self.writes.append((method, key))
+            return {"id": "new"} if method == "POST" else []
+        return self.api(method, url, key, *a, **kw)
+
+    def refused_unbound(self, message):
+        for argv in self.COMMANDS:
+            self.assertEqual(self.cli(*argv, "--profile", "alice", request=self.fake), 1, self.stdout)
+            self.assertIn(message, self.stderr)
+            self.assertIsNone(self.bound())
+        self.assertEqual(self.writes, [])
+        for name in ("plan.json", "download-plan.json"):
+            self.assertFalse(os.path.exists(f"out/alice/{name}"))
+
+    def test_every_set_key_is_compared(self):
+        self.env["IMMICH_API_KEY_ALICE"] = "bob-secret"
+        self.refused_unbound(self.REFUSAL)
+
+    def test_an_unreadable_cache_cannot_hide_a_wrong_key(self):
+        self.assertEqual(self.cli("index", "--profile", "bob"), 0, self.stderr)
+        self.env = {"IMMICH_API_KEY_ALICE": "bob-secret"}
+        for how in ("locked", "corrupt"):
+            with self.broken(how):
+                self.refused_unbound(self.UNREADABLE)
+                self.assertEqual(self.cli("profiles", "check"), 1)
+                self.assertIn("status: UNUSABLE", self.stdout.split("\n[bob]\n")[0])
+
+    def test_an_unreadable_cache_is_only_a_note_once_the_key_told_us(self):
+        self.assertEqual(self.cli("index", "--profile", "bob"), 0, self.stderr)
+        with self.broken("corrupt"):
+            self.assertEqual(self.cli("index", "--profile", "alice"), 0, self.stderr)
+            self.assertIn("couldn't be compared with bob", self.stdout)
+            del self.env["IMMICH_API_KEY_BOB"]
+            self.assertEqual(self.cli("index", "--profile", "alice"), 0, self.stderr)
+            self.assertIn("couldn't be compared with bob", self.stdout)
+
+    def test_once_bound_only_match_reads_every_key(self):
+        self.ini(section("alice", accept_from="carol"), section("bob"), section("carol"))
+        self.assertEqual(self.match(), 0, self.stderr)
+        for argv, keys in ((("index",), {"alice"}), (("albums", "a.json"), {"alice"}),
+                           (("missing", "inv.json"), {"alice", "carol"}),
+                           (("match", "inv.json"), {"alice", "bob", "carol"})):
+            self.api.calls = []
+            self.assertEqual(self.cli(*argv, "--profile", "alice"), 0, self.stderr)
+            self.assertEqual({key.split("-")[0] for _, key in self.api.calls}, keys, argv)
+
+    def test_first_use_asks_each_at_its_own_server(self):
+        self.ini(section("alice"), section("bob", OTHER_URL))
+        self.assertEqual(self.cli("index", "--profile", "alice"), 0, self.stderr)
+        self.assertEqual({(url.split("/api/")[0], key) for url, key in self.api.calls},
+                         {(URL, "alice-secret"), (OTHER_URL, "bob-secret")})
+
+    def test_an_unreachable_server_is_noted_on_first_use(self):
+        self.api.down.add("bob-secret")
+        note = "note: couldn't ask which Immich user bob's key belongs to, so it wasn't compared: cannot reach"
+        for argv in (("index",), ("missing", "inv.json"), ("albums", "a.json"), ("match", "inv.json")):
+            shutil.rmtree(".cache", ignore_errors=True)
+            self.assertEqual(self.cli(*argv, "--profile", "alice"), 0, self.stderr)
+            self.assertIn(note, self.stdout, argv)
+        self.assertEqual(self.match(), 0, self.stderr)
+        self.assertNotIn(note, self.stdout)
+
+    def test_binding_an_accepted_account_compares_every_key_too(self):
+        self.ini(section("alice", accept_from="bob"), section("bob"), section("carol"))
+        self.assertEqual(self.cli("index", "--profile", "alice"), 0, self.stderr)
+        self.env["IMMICH_API_KEY_BOB"] = "carol-secret"
+        for argv in (("missing", "inv.json"), ("match", "inv.json")):
+            self.assert_refused("profiles bob and carol are the same Immich user", *argv, "--profile", "alice")
+            self.assertIsNone(self.bound("bob"))
+
+
+class ForgottenProfile(Case):
+    def setUp(self):
+        super().setUp()
+        self.env = {"IMMICH_URL": URL, "IMMICH_API_KEY": "alice-secret", **ENV}
+        self.inventory([rec()], "BOB@example.com", "bob.json")
+        self.inventory([rec()], "dave@example.com", "dave.json")
+        for name, account in (("a-bob.json", "bob@example.com"), ("a-dave.json", "dave@example.com")):
+            self.write(name, {"kind": "albums", "account": account, "albums": []})
+
+    def test_a_listed_account_needs_its_profile(self):
+        for argv, path in ((("match", "bob.json"), "bob.json"), (("missing", "bob.json"), "bob.json"),
+                           (("match", "dave.json", "bob.json"), "bob.json"), (("albums", "a-bob.json"), "a-bob.json"),
+                           (("albums", "a-dave.json", "--inventory", "bob.json"), "bob.json")):
+            self.assert_refused(f"profiles.ini lists the Google account of {path} under profile bob; add --profile bob",
+                                *argv)
+        self.assert_refused("add --profile bob", "--db", "other.db", "match", "bob.json")
+        self.assertEqual(self.api.calls, [])
+        self.assertFalse(os.path.exists(".cache"))
+
+    def test_unlisted_accounts_and_other_commands_are_unchanged(self):
+        self.inventory([rec()], None, "nobody.json")
+        for argv in (("match", "dave.json"), ("missing", "dave.json"), ("albums", "a-dave.json"),
+                     ("match", "nobody.json"), ("index",), ("report",)):
+            self.assertEqual(self.cli(*argv), 0, self.stderr)
+        os.remove("profiles.ini")
+        self.assertEqual(self.cli("match", "bob.json"), 0, self.stderr)
+
+    def test_a_profiles_file_that_cannot_be_read_is_not_ignored(self):
+        self.ini("not an ini")
+        for argv in (("match", "dave.json"), ("missing", "dave.json"), ("albums", "a-dave.json")):
+            self.assert_refused("not a valid profiles file", *argv)
+        os.remove("profiles.ini")
+        os.symlink("gone.ini", "profiles.ini")
+        self.assert_refused("no profiles file", "match", "dave.json")
+        self.assertEqual(self.api.calls, [])
+
+
+class CopiedCache(Case):
+    """The cache used without profiles, copied into one profile's folder to keep its album links."""
+
+    def setUp(self):
+        super().setUp()
+        self.api.give("alice-secret")
+        env, self.env = self.env, {"IMMICH_URL": URL, "IMMICH_API_KEY": "alice-secret"}
+        self.assertEqual(self.cli("index"), 0, self.stderr)
+        self.env = env
+        with contextlib.closing(sqlite3.connect(".cache/prune.db")) as db, db:
+            db.execute("INSERT INTO album_map VALUES ('g1', 'album-1')")
+        os.makedirs(".cache/alice")
+        shutil.copy(".cache/prune.db", ".cache/alice/prune.db")
+
+    def links(self):
+        with contextlib.closing(sqlite3.connect(".cache/alice/prune.db")) as db:
+            return list(db.execute("SELECT * FROM album_map"))
+
+    def used(self, word):
+        self.assertEqual(self.match(), 0, self.stderr)
+        self.assertIn(f"Immich index {word}", self.stdout)
+        self.assertEqual(self.outcome(), [("trash", "matched", "")])
+        self.assertEqual((self.bound(), self.links()), ("alice-id", [("g1", "album-1")]))
+
+    def test_reused_when_fresh(self):
+        self.used("reused")
+
+    def test_rebuilt_when_stale_or_from_an_older_version(self):
+        self.age("alice")
+        self.used("refreshed")
+        with contextlib.closing(sqlite3.connect(".cache/alice/prune.db")) as db:
+            db.execute("PRAGMA user_version = 0")
+        self.used("refreshed")
+
+    def test_refused_for_another_users_key(self):
+        self.env["IMMICH_API_KEY_ALICE"] = "carol-secret"
+        self.assert_refused("another Immich user than the profile's index")
+        self.assertEqual((self.bound(), self.links()), ("alice-id", [("g1", "album-1")]))
 
 
 class GoogleBinding(Case):

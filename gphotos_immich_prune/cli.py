@@ -92,11 +92,19 @@ def _connection(prof):
 class _Family:
     """What one command knows about the profiles. Each URL and key is asked for its user only once."""
 
-    def __init__(self, prof, everyone, keys_of=()):
+    def __init__(self, prof, everyone, keys_of=(), binds=()):
         self.everyone, self.asked = everyone, {}
         # An unreadable cache of an account this run accepts is an error (linked ones are, whatever is listed).
         self.needed = set(prof.accept_from) if prof else set()
-        self.seen = {p.name: profiles.resolve_user(p, self.ask) for p in keys_of}
+        # Before one of the caches in `binds` is bound, every key that is set is compared.
+        first = any(profiles.cached_user(p) is None for p in binds)
+        self.seen = {}
+        for p in everyone.values() if first else keys_of:
+            failed = None
+            if first and p is not prof:
+                failed = lambda e, name=p.name: print(f"note: couldn't ask which Immich user {name}'s key belongs "
+                                                      f"to, so it wasn't compared: {e}")
+            self.seen[p.name] = profiles.resolve_user(p, self.ask, failed)
 
     def ask(self, url, key):
         """`immich.whoami`, remembering the answer or the failure."""
@@ -133,7 +141,8 @@ def cmd_index(args):
         url, key = _connection(prof)
         if not key:
             raise immich.ImmichError(f"{prof.key_label} is not set")
-        _guard(db, prof, immich.whoami(url, key), _Family(prof, everyone))
+        family = _Family(prof, everyone, binds=[prof])
+        _guard(db, prof, family.ask(url, key), family)
         was_bound = store.get_meta(db, "immich_user_id")
         n = immich.refresh_index(db, config=(url, key), pinned=True)
         _announce(db, prof, was_bound)
@@ -235,6 +244,20 @@ def _reading_all(db, verified, others):
         yield owner
 
 
+def _refuse_profiled(args, paths):
+    """Without --profile, a listed person's export would be matched against whatever IMMICH_* names."""
+    if args.profile is not None or not os.path.lexists(profiles.FILE):
+        return
+    listed = {p.google.casefold(): p.name for p in profiles.load(profiles.FILE).values()}
+    for path in paths:
+        with open(path) as fh:
+            account = json.load(fh).get("account")
+        name = listed.get(str(account or "").casefold())
+        if name:
+            raise SystemExit(f"{profiles.FILE} lists the Google account of {path} under profile {name}; "
+                             f"add --profile {name}")
+
+
 def _scope_filter(records, args):
     scope = {}
     if args.year:
@@ -253,8 +276,9 @@ def _scope_filter(records, args):
 
 def cmd_match(args):
     prof, everyone = _setup(args)
+    _refuse_profiled(args, args.inventory)
     db = _open(args.db)
-    family = _Family(prof, everyone, everyone.values())
+    family = _Family(prof, everyone, everyone.values(), [prof] if prof else [])
     verified = _ensure_index(db, args, prof, family)
     records, account = _load_inventories(args.inventory, prof)
     records, scope = _scope_filter(records, args)
@@ -291,9 +315,10 @@ def cmd_match(args):
 
 def cmd_missing(args):
     prof, everyone = _setup(args)
+    _refuse_profiled(args, args.inventory)
     db = _open(args.db)
-    read = [p for p in everyone.values() if p is prof or p.name in prof.accept_from] if prof else []
-    family = _Family(prof, everyone, read)
+    read = [prof, *(everyone[n] for n in prof.accept_from)] if prof else []
+    family = _Family(prof, everyone, read, read)
     verified = _ensure_index(db, args, prof, family)
     records, account = _load_inventories(args.inventory, prof)
     records, scope = _scope_filter(records, args)
@@ -323,6 +348,7 @@ def cmd_missing(args):
 
 def cmd_albums(args):
     prof, everyone = _setup(args)
+    _refuse_profiled(args, [*args.albums, *args.inventory])
     db = _open(args.db)
     found, account = albums.load(args.albums)
     _check_account(account, prof, "the album export")
@@ -338,7 +364,7 @@ def cmd_albums(args):
         api = albums.Api(config)
     else:
         api = albums.Api()
-    verified = _ensure_index(db, args, prof, _Family(prof, everyone))
+    verified = _ensure_index(db, args, prof, _Family(prof, everyone, binds=[prof] if prof else []))
     if prof:
         profiles.bind_google(db, prof)
     existing = api.owned_albums()
