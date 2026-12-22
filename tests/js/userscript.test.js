@@ -24,7 +24,8 @@ const libraryItem = (who) => [`${who}-key`, [null, 100, 100], TS, `${who}-dedup`
 function load(indexedDB = fakeIndexedDB()) {
   const page = fakeDom();
   // items: what fDcn4b knows by mediaKey; reject: makes Google refuse a call
-  // respond returns an HTTP status, 'lost' (no reply) or 'garbled'
+  // respond returns an HTTP status, 'lost' (no reply), 'garbled', 'no body', 'bad payload' or
+  // 'empty payload'; reject returns true or an error code
   const tab = { account: ALICE, sent: [], onSleep: null, respond: null, reject: null, confirm: true, asked: [], items: {}, signedOut: false };
   let who; // answers belong to whoever signed the request
   let asked; // payload of the request being answered
@@ -65,11 +66,17 @@ function load(indexedDB = fakeIndexedDB()) {
       who = body.get('at').slice(3).split('@')[0];
       const reply = (tab.respond && tab.respond(rpcid)) || 200;
       if (reply === 'lost') throw new Error('connection reset');
-      const status = reply === 'garbled' ? 200 : reply;
+      const status = typeof reply === 'string' ? 200 : reply;
       const refused = tab.reject && tab.reject(rpcid, asked);
-      const answer = refused ? [null, null, null, [3]] : [JSON.stringify(answers[rpcid]()), null, null, null];
+      const answer = refused ? [null, null, null, [refused === true ? 3 : refused]]
+        : reply === 'empty payload' ? [null, null, null, null]
+          : [reply === 'bad payload' ? '[' : JSON.stringify(answers[rpcid]()), null, null, null];
       const line = JSON.stringify([['wrb.fr', rpcid, ...answer]]);
-      return { status, ok: status === 200, text: async () => (reply === 'garbled' ? '<html>' : `)]}'\n\n${line}\n`) };
+      const text = async () => {
+        if (reply === 'no body') throw new Error('stream interrupted');
+        return reply === 'garbled' ? '<html>' : `)]}'\n\n${line}\n`;
+      };
+      return { status, ok: status === 200, text };
     },
   };
   const hooked = SCRIPT.replace(/\n}\)\(\);\s*$/, '\n  globalThis.__test = { run, api, storeFor };\n})();\n');
@@ -547,7 +554,8 @@ for (let attempt = 1; attempt <= 6; attempt++) {
   });
 }
 
-for (const [name, reply] of [['a lost reply', 'lost'], ['HTTP 500', 500], ['HTTP 408', 408], ['an unreadable reply', 'garbled']]) {
+for (const [name, reply] of [['a lost reply', 'lost'], ['HTTP 500', 500], ['HTTP 408', 408], ['an unreadable reply', 'garbled'],
+  ['a body that cannot be read', 'no body'], ['a payload that cannot be parsed', 'bad payload'], ['an empty payload', 'empty payload']]) {
   test(`after ${name} the items are logged unknown and re-checked before the second send`, async () => {
     const app = await readyToTrash(['k1', 'k2']);
     let during;
@@ -774,4 +782,111 @@ test('taking back an unsent mark restores the earlier unknown entry', async () =
   app.tab.respond = (rpcid) => (rpcid === 'XwAOJf' ? 401 : undefined);
   await trash(app, 1);
   assert.deepStrictEqual(entry(app, 'k1'), before);
+});
+
+test('a failed write request still reports and downloads the unsaved entries', async () => {
+  const app = await readyToTrash(['k1']);
+  app.tab.respond = (rpcid) => { if (rpcid === 'XwAOJf') app.indexedDB.faults.failRequests.add('trashlog'); };
+  await app.press('Start trash');
+  assert.match(app.log(), /could not save the trash log: QuotaExceededError/);
+  assert.match(app.log(), /1 items were trashed but not logged/);
+  assert.match(app.log(), /error: QuotaExceededError/);
+  assert.deepStrictEqual(unsaved(app)[0].data.entries.map((e) => e.status), ['trashed']);
+});
+
+const pilot = async (app, n) => {
+  app.page.input('first N only (pilot)').value = String(n);
+  await trash(app, n);
+};
+const thirty = Array.from({ length: 30 }, (_, i) => `k${String(i).padStart(2, '0')}`);
+const sentKeys = (app) => sends(app).map((c) => JSON.parse(c.payload)[2]);
+// The first batch of 25 loses its reply and then no longer passes the re-check.
+async function stuckBatch() {
+  const app = await readyToTrash(thirty);
+  app.tab.respond = (rpcid) => {
+    if (rpcid !== 'XwAOJf' || sends(app).length !== 1) return undefined;
+    for (const id of thirty.slice(0, 25)) delete app.tab.items[id];
+    return 'lost';
+  };
+  await pilot(app, 25);
+  assert.match(app.log(), /trashed 0, skipped 0, failed 0, unknown 25/);
+  return app;
+}
+
+test('unknown items do not block the next pilot in the same tab', async () => {
+  const app = await stuckBatch();
+  await pilot(app, 10);
+  assert.deepStrictEqual(sentKeys(app)[1], thirty.slice(25).map((id) => `${id}-dedup`));
+});
+
+test('unknown items go last when the plan is loaded again', async () => {
+  const app = await stuckBatch();
+  const later = load(app.indexedDB);
+  for (const id of thirty.slice(25)) later.tab.items[id] = item(id);
+  await later.loadPlan(planOf(thirty, 'A'));
+  await pilot(later, 10);
+  assert.deepStrictEqual(sentKeys(later), [thirty.slice(25).map((id) => `${id}-dedup`)]);
+});
+
+test('an unknown item is retried from the same tab', async () => {
+  const app = await readyToTrash(['k1']);
+  loseTrashReplies(app, () => app.page.button('Stop').click());
+  await app.press('Start trash');
+  app.tab.respond = null;
+  await trash(app, 1);
+  assert.deepStrictEqual(logOf(app), [['k1', 'trashed']]);
+});
+
+test('an account change while the log is written stops the send', async () => {
+  const app = await readyToTrash(['k1']);
+  app.indexedDB.faults.onWrite = (store) => { if (store === 'trashlog') app.tab.account = BOB; };
+  await app.press('Start trash');
+  assert.strictEqual(sends(app).length, 0);
+  assert.match(app.log(), /account in this tab changed/);
+  assert.deepStrictEqual(logOf(app), []);
+});
+
+for (const code of [3, 5, 7, 9, 16]) {
+  test(`code ${code} says not done: a rejected single item is logged failed`, async () => {
+    const app = await readyToTrash(['k1']);
+    app.tab.reject = (rpcid) => rpcid === 'XwAOJf' && code;
+    await app.press('Start trash');
+    assert.deepStrictEqual(logOf(app), [['k1', 'failed']]);
+  });
+}
+
+test('a clear rejection of a batch is retried item by item without a re-check, and logged failed', async () => {
+  const app = await readyToTrash(['k1', 'k2']);
+  app.tab.reject = (rpcid, payload) => rpcid === 'XwAOJf' && (isBatch(rpcid, payload) || payload[2][0] === 'k2-dedup') && 9;
+  await app.press('Start trash');
+  assert.deepStrictEqual(calls(app), ['fDcn4b', 'fDcn4b', 'XwAOJf', 'XwAOJf', 'XwAOJf']);
+  assert.deepStrictEqual(logOf(app), [['k1', 'trashed'], ['k2', 'failed']]);
+});
+
+test('an unclear code for a single item leaves it unknown', async () => {
+  const app = await readyToTrash(['k1']);
+  app.tab.reject = (rpcid) => rpcid === 'XwAOJf' && 13;
+  await app.press('Start trash');
+  assert.deepStrictEqual(logOf(app), [['k1', 'unknown']]);
+  assert.match(entry(app, 'k1').reason, /no clear answer: XwAOJf rejected \(13\)/);
+});
+
+test('an unclear code for a batch re-checks each item before its single send', async () => {
+  const app = await readyToTrash(['k1', 'k2']);
+  app.tab.reject = (rpcid, payload) => {
+    if (!isBatch(rpcid, payload)) return false;
+    delete app.tab.items.k1;
+    return 13;
+  };
+  await app.press('Start trash');
+  assert.deepStrictEqual(calls(app), ['fDcn4b', 'fDcn4b', 'XwAOJf', 'fDcn4b', 'fDcn4b', 'XwAOJf']);
+  assert.deepStrictEqual(sentKeys(app)[1], ['k2-dedup']);
+  assert.deepStrictEqual(logOf(app), [['k1', 'unknown'], ['k2', 'trashed']]);
+});
+
+test('an unclear code followed by a clear one stays unknown', async () => {
+  const app = await readyToTrash(['k1', 'k2']);
+  app.tab.reject = (rpcid, payload) => rpcid === 'XwAOJf' && (isBatch(rpcid, payload) ? 13 : 3);
+  await app.press('Start trash');
+  assert.deepStrictEqual(logOf(app), [['k1', 'unknown'], ['k2', 'unknown']]);
 });

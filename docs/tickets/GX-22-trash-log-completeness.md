@@ -16,8 +16,8 @@ Found in the GX-02 review, reproduced with fakes or in a headless browser:
 `userscript/gphotos-immich-prune.user.js`, `tests/js/userscript.test.js`, `tests/js/fakes/`, `README.md`, `AGENTS.md`, `docs/tickets/GX-08-google-client.md` and `GX-13-trash-flow.md` (only if a finding changes them)
 
 ## Tasks
-1. When a trash call ends without a clear answer (network error, timeout, 5xx, unreadable reply), log its items as `unknown` before anything else happens. `RpcRejected` is a clear answer.
-2. Before a trash call is sent again, by the automatic retry or a later run, re-check the items. One that does not pass stays `unknown` and is not sent. `unknown` never counts as done when a plan is loaded.
+1. When a trash call ends without a clear answer (network error, timeout, 5xx, unreadable reply), log its items as `unknown` before anything else happens. A rejection (`RpcRejected`) is a clear "not done" only with code 3, 5, 7, 9 or 16; any other code is unclear too: keep `unknown`, and re-check before the per-item sends. The codes are assumed to be gRPC status codes (unverified; check live).
+2. Before a trash call is sent again, by the automatic retry or a later run, re-check the items. One that does not pass stays `unknown` and is not sent. `unknown` never counts as done when a plan is loaded, and goes after all other pending items, on load and after each run.
    - Not done here: counting an item that left the library as `trashed` ("confirmed after a lost reply"). What `fDcn4b` returns for a trashed item has never been observed, so nothing can prove it yet. Needs a live look first.
 3. A `trashed` entry is never replaced by `skipped`, `failed` or `unknown`. Read and write in one transaction.
 4. If the log can't be saved: keep the original error visible, say "N items were trashed but not logged", offer those entries as a download at once, and stop the run.

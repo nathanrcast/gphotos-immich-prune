@@ -308,7 +308,7 @@ report [--year YYYY] [--out DIR]   re-render outputs from the last match
 - **One write call to Google.** The only modifying request is "move to Trash". On the Immich side, only `albums --apply` writes, and it only adds. The tool never empties Trash and never deletes permanently.
 - **Typed confirmation and a pilot field** before any trash run.
 - **Live re-check** of each batch against the current state of your library.
-- **The log comes first.** Items are saved as `unknown` before a trash call is sent, and are only sent again after a fresh re-check. If the log can't be saved, the run stops and downloads the entries it could not save.
+- **The log comes first.** Items are saved as `unknown` before a trash call is sent. A trash call is never repeated without a fresh re-check unless the answer was a clear "not done". If the log can't be saved, the run stops and downloads the entries it could not save.
 - **Plan expiry and account check** — stale or foreign plans are refused.
 - **Trash and download plans can't be swapped.** A download plan lists exactly what Immich *doesn't* have, so it keeps its items under `downloads`, not `items`, with `"kind": "download"`. The trash loader refuses it.
 - **Fresh Immich data.** `match` re-reads Immich when its cache is older than 6 hours (`--max-index-age`), so a plan is never built on old Immich data. Use `--refresh-index` if you deleted from Immich in the last few hours.
@@ -324,10 +324,10 @@ Each entry has a `status`:
 |---|---|
 | `trashed` | Google confirmed the move. It is never overwritten by another status. |
 | `skipped` | Failed the live re-check, so it was not sent. |
-| `failed` | Google rejected the call for this item. |
-| `unknown` | A trash call was sent and no clear answer came back (lost reply, timeout, server error, closed tab). **The item may be in Trash.** |
+| `failed` | Google rejected the call for this item with an error code taken to mean nothing was done. |
+| `unknown` | A trash call was sent and no clear answer came back (lost reply, timeout, server error, any other error code, closed tab). **The item may be in Trash.** |
 
-For `unknown` items, look in **Google Photos → Trash** and restore anything you want back. They do not count as done: load the plan again and each one is listed, re-checked and, only if it still passes as a normal library item, sent again. One that does not pass stays `unknown`, even if it is in Trash: the tool does not yet read the Trash to confirm it.
+For `unknown` items, look in **Google Photos → Trash** and restore anything you want back. They do not count as done: load the plan again and each one is listed, put after all other items, re-checked and, only if it still passes as a normal library item, sent again. One that does not pass stays `unknown`, even if it is in Trash: the tool does not yet read the Trash to confirm it.
 
 ## Privacy
 

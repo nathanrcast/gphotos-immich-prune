@@ -44,9 +44,14 @@
   const nowMs = () => Date.now();
 
   class AuthError extends Error {}
+  // Assumed to be gRPC status codes (unverified): only these say a write was not done.
+  const NOT_DONE_CODES = new Set([3, 5, 7, 9, 16]);
   class RpcRejected extends Error {
     constructor(rpcid, code) { super(`${rpcid} rejected (${code})`); this.rpcid = rpcid; this.code = code; }
+    get notDone() { return NOT_DONE_CODES.has(this.code); }
   }
+  // Some browser errors have a name and no message.
+  const describe = (e) => [e.name !== 'Error' && e.name, e.message].filter(Boolean).join(': ');
   class Stopped extends Error {}
   // A write that may or may not have happened.
   class Unclear extends Error {
@@ -307,7 +312,7 @@
       const tx = d.transaction(names, 'readwrite');
       const out = fn(tx);
       tx.oncomplete = () => res(out);
-      tx.onerror = () => rej(tx.error);
+      // not onerror: tx.error is not set yet there, and abort always follows
       tx.onabort = () => rej(tx.error || new Error('saving progress was aborted'));
     });
     // Reads and writes each trash-log entry inside one transaction, so two tabs cannot interleave.
@@ -780,9 +785,9 @@
     plan = p;
     const entries = await s.all('trashlog');
     const done = new Set(entries.filter((x) => x.status !== 'unknown').map((x) => x.mediaKey));
-    plan.pending = p.items.filter((i) => !done.has(i.mediaKey));
-    const unsure = new Set(entries.filter((x) => x.status === 'unknown').map((x) => x.mediaKey));
-    const unknown = plan.pending.filter((i) => unsure.has(i.mediaKey));
+    plan.unsure = new Set(entries.filter((x) => x.status === 'unknown').map((x) => x.mediaKey));
+    plan.pending = unknownLast(p.items.filter((i) => !done.has(i.mediaKey)), plan.unsure);
+    const unknown = plan.pending.filter((i) => plan.unsure.has(i.mediaKey));
     ui.confirm.disabled = false;
     log(`plan loaded: ${p.items.length} items (${plan.pending.length} not yet processed). First 20 files:`);
     plan.pending.slice(0, 20).forEach((i) => log('  ' + i.fileName));
@@ -793,6 +798,9 @@
     log('Trashing also takes items out of their Google albums. To copy albums to Immich, run "Export albums" first.');
     log('Type the number of items to trash in the confirm box, then press "Start trash".');
   }
+
+  // Unknown items may never pass again; kept at the end they cannot fill every "first N" pilot.
+  const unknownLast = (items, unsure) => [...items].sort((a, b) => unsure.has(a.mediaKey) - unsure.has(b.mediaKey));
 
   function trashTarget() {
     const n = parseInt(ui.firstN.value, 10);
@@ -820,7 +828,7 @@
         try {
           (await s.logSave(entries)).forEach((e) => status.set(e.mediaKey, e.status));
         } catch (err) {
-          log(`could not save the trash log: ${err.message}`);
+          log(`could not save the trash log: ${describe(err)}`);
           const n = entries.filter((e) => e.status === 'trashed').length;
           if (n) log(`${n} items were trashed but not logged`);
           const name = `trash-log-unsaved-${fileTag(s.account)}.json`;
@@ -834,15 +842,26 @@
         try {
           return (await s.logMark(items.map((i) => logEntry(i, 'unknown', 'sent, no reply recorded')))).filter(Boolean);
         } catch (err) {
-          log(`could not save the trash log: ${err.message}; nothing more was sent`);
+          log(`could not save the trash log: ${describe(err)}; nothing more was sent`);
           throw err;
         }
       },
       async retract(undo) {
         try { await s.logRetract(undo); }
-        catch (err) { log(`could not update the trash log: ${err.message}; items that were not sent stay logged as unknown`); }
+        catch (err) { log(`could not update the trash log: ${describe(err)}; items that were not sent stay logged as unknown`); }
       },
     };
+  }
+
+  // The items that may be sent again after a call without a clear answer.
+  async function stillPassing(items) {
+    const again = [];
+    for (const g of items) {
+      const why = await recheck(g);
+      if (why) log(`${g.fileName} stays unknown, not sent again: ${why}`);
+      else again.push(g);
+    }
+    return again;
   }
 
   // Trashes items that have just passed the re-check. After a missing answer they are logged
@@ -855,7 +874,8 @@
         await api.trash(go.map((g) => g.dedupKey), { first, sending: async () => { undo = undo || await book.mark(go); } });
       } catch (e) {
         if (!(e instanceof Unclear)) {
-          if (undo) await book.retract(undo);
+          if (e instanceof RpcRejected && !e.notDone) await book.save(go.map((g) => logEntry(g, 'unknown', `no clear answer: ${e.message}`)));
+          else if (undo) await book.retract(undo);
           e.sent = go;
           throw e;
         }
@@ -863,13 +883,7 @@
         if (e.attempt >= MAX_ATTEMPTS) throw new Error(`XwAOJf failed after ${MAX_ATTEMPTS} attempts (${e.message})`);
         await backoff('XwAOJf', e.attempt, e.message);
         first = e.attempt + 1;
-        const again = [];
-        for (const g of go) {
-          const why = await recheck(g);
-          if (why) log(`${g.fileName} stays unknown, not sent again: ${why}`);
-          else again.push(g);
-        }
-        go = again;
+        go = await stillPassing(go);
         continue;
       }
       await book.save(go.map((g) => logEntry(g, 'trashed')));
@@ -903,6 +917,7 @@
         } catch (e) {
           if (!(e instanceof RpcRejected)) throw e;
           for (const g of e.sent) {
+            if (!e.notDone && !(await stillPassing([g])).length) continue;
             try { await trashItems([g], book); }
             catch (e2) { if (!(e2 instanceof RpcRejected)) throw e2; await book.save([logEntry(g, 'failed', e2.message)]); }
           }
@@ -910,7 +925,8 @@
         setStatus(`trash: ${Math.min(i + TRASH_BATCH, todo.length)}/${todo.length} (${tally()})`);
       }
     } finally {
-      p.pending = p.pending.filter((x) => (book.status.get(x.mediaKey) || 'unknown') === 'unknown');
+      book.status.forEach((v, key) => (v === 'unknown' ? p.unsure.add(key) : p.unsure.delete(key)));
+      p.pending = unknownLast(p.pending.filter((x) => (book.status.get(x.mediaKey) || 'unknown') === 'unknown'), p.unsure);
       if (count('unknown')) log(`${count('unknown')} item(s) are unknown (they may or may not be in Trash). Look in Google Photos \u2192 Trash; "Download log" lists them.`);
     }
     log(`trash run finished: ${tally()}. Trash is recoverable for 60 days; nothing was emptied.`);
@@ -1045,7 +1061,7 @@
     catch (e) {
       if (e instanceof Stopped) { setStatus('stopped; progress is saved, press the button again to resume'); log('stopped'); }
       else if (e instanceof AuthError) { setStatus('PAUSED: reload this tab, then press the button again'); log(`session problem: ${e.message}. Reload the tab; progress is saved and resumes from the cursor.`); }
-      else { setStatus('error'); log(`error: ${e.message}`); console.error(e); }
+      else { setStatus('error'); log(`error: ${describe(e)}`); console.error(e); }
     } finally {
       pinned = undefined;
       busy = false;

@@ -6,7 +6,7 @@
 // run one request per turn, auto-commit when none is left and apply writes only on commit.
 
 const later = (fn) => setImmediate(fn);
-const fail = (name, message) => Object.assign(new Error(message || name), { name });
+const fail = (name, message) => Object.assign(new Error(message ?? name), { name });
 
 const overlap = (a, b) => (a.mode === 'readwrite' || b.mode === 'readwrite') && a.scope.some((n) => b.scope.includes(n));
 
@@ -19,7 +19,7 @@ function schedule(data) {
   });
 }
 
-function transaction(data, scope, mode, failWrites) {
+function transaction(data, scope, mode, faults) {
   const requests = [];
   const written = new Set();
   let rows = null; // this transaction's copy, made when it starts
@@ -42,18 +42,27 @@ function transaction(data, scope, mode, failWrites) {
     const next = requests.shift();
     if (!next) {
       // a failing write (full disk) keeps nothing and fires only `abort`
-      const full = mode === 'readwrite' && scope.some((n) => failWrites.has(n));
-      return finish(full ? fail('QuotaExceededError') : null);
+      const full = mode === 'readwrite' && scope.some((n) => faults.failWrites.has(n));
+      return finish(full ? fail('QuotaExceededError', '') : null);
     }
+    if (next.write && faults.failRequests.has(next.write)) {
+      // the request fails: its error event reaches the transaction before tx.error is set
+      next.rq.error = fail('QuotaExceededError', '');
+      if (next.rq.onerror) next.rq.onerror({ preventDefault() {} });
+      tx.error = null;
+      if (tx.onerror) tx.onerror();
+      return finish(next.rq.error);
+    }
+    if (next.write) faults.onWrite(next.write);
     next.rq.result = next.run(rows);
     if (next.rq.onsuccess) next.rq.onsuccess();
     return later(tx.step);
   };
 
-  const request = (run) => {
+  const request = (run, write) => {
     if (finished) throw fail('TransactionInactiveError');
     const rq = {};
-    requests.push({ rq, run });
+    requests.push({ rq, run, write });
     return rq;
   };
 
@@ -75,16 +84,16 @@ function transaction(data, scope, mode, failWrites) {
       put: (value) => {
         writable();
         const v = structuredClone(value);
-        return request((r) => { r.get(name).set(v[keyPath], v); return v[keyPath]; });
+        return request((r) => { r.get(name).set(v[keyPath], v); return v[keyPath]; }, name);
       },
-      delete: (key) => { writable(); return request((r) => { r.get(name).delete(key); }); },
-      clear: () => { writable(); return request((r) => { r.get(name).clear(); }); },
+      delete: (key) => { writable(); return request((r) => { r.get(name).delete(key); }, name); },
+      clear: () => { writable(); return request((r) => { r.get(name).clear(); }, name); },
     };
   };
   return tx;
 }
 
-function connection(data, failWrites) {
+function connection(data, faults) {
   let closed = false;
   return {
     createObjectStore: (name, opts) => { data.stores.set(name, { keyPath: opts.keyPath, rows: new Map() }); },
@@ -93,7 +102,7 @@ function connection(data, failWrites) {
       if (closed) throw fail('InvalidStateError', 'connection is closed');
       const scope = [].concat(names);
       for (const n of scope) if (!data.stores.has(n)) throw fail('NotFoundError', `no store ${n}`);
-      const tx = transaction(data, scope, mode, failWrites);
+      const tx = transaction(data, scope, mode, faults);
       data.queue.push(tx);
       schedule(data);
       return tx;
@@ -105,8 +114,11 @@ function fakeIndexedDB() {
   const dbs = new Map();
   const failWrites = new Set(); // store names
   const failOpen = new Set(); // database names
+  // failRequests: store names whose write requests fail; onWrite(store) runs as one is applied
+  const faults = { failWrites, failRequests: new Set(), onWrite: () => {} };
 
   return {
+    faults,
     failWrites,
     failOpen,
     open(name, version) {
@@ -118,7 +130,7 @@ function fakeIndexedDB() {
         const target = version === undefined ? current || 1 : version;
         if (target < current) { rq.error = fail('VersionError'); return rq.onerror({ preventDefault() {} }); }
         const data = existing || { version: 0, stores: new Map(), queue: [] };
-        rq.result = connection(data, failWrites);
+        rq.result = connection(data, faults);
         if (target > current) {
           let aborted = false;
           rq.transaction = { abort: () => { aborted = true; } };
