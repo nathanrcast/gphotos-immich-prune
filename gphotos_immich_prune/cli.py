@@ -104,7 +104,13 @@ class _Family:
             if first and p is not prof:
                 failed = lambda e, name=p.name: print(f"note: couldn't ask which Immich user {name}'s key belongs "
                                                       f"to, so it wasn't compared: {e}")
-            self.seen[p.name] = profiles.resolve_user(p, self.ask, failed)
+
+            def ask(url, key, p=p):
+                if p is not prof and (url, key) not in self.asked:
+                    print(f"asking {p.name}'s server which Immich user the key belongs to", flush=True)
+                return self.ask(url, key)
+
+            self.seen[p.name] = profiles.resolve_user(p, ask, failed)
 
     def ask(self, url, key):
         """`immich.whoami`, remembering the answer or the failure."""

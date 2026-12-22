@@ -230,6 +230,17 @@ key_env = IMMICH_API_KEY_BOB
 
 A profile name may use letters, digits, `-` and `_` (up to 32).
 
+### Keeping your album links
+
+If you already used the tool without profiles, `.cache/prune.db` holds which Immich album each Google album was copied to. **Before your first `--profile` run**, copy it into the profile of the person whose cache it was, and nobody else's:
+
+```bash
+mkdir -p .cache/alice
+cp .cache/prune.db .cache/alice/prune.db    # next to profiles.ini; only if that cache was Alice's
+```
+
+A copy that recorded its Immich user stays bound to that user: with another user's key the run stops. A cache from an earlier version has no recorded user yet, so set everyone's keys or run `profiles check` first.
+
 ### Walkthrough: Alice and Bob
 
 Each person creates their own key with the permissions above. Then run `profiles check` **before the first `index` or `match`**: it shows which Immich user each key belongs to while nothing is bound yet.
@@ -244,17 +255,6 @@ python3 -m gphotos_immich_prune match google-inventory-bob-2015.json --profile b
 ```
 
 `profiles check` says for each profile whether the key is set, which Immich user it is, which permissions are missing or unneeded and how old the index is. It exits with status 1 if any profile is unusable, including when two profiles turn out to be the same Immich user.
-
-### Keeping your album links
-
-If you already used the tool without profiles, `.cache/prune.db` holds which Immich album each Google album was copied to. **Before your first `--profile` run**, copy it into the profile of the person whose cache it was, and nobody else's:
-
-```bash
-mkdir -p .cache/alice
-cp .cache/prune.db .cache/alice/prune.db    # next to profiles.ini; only if that cache was Alice's
-```
-
-The copy stays bound to the Immich user it was built for: with another user's key the run stops.
 
 Alice's items are matched against Alice's Immich account. A photo that only Bob's account holds is **kept** and reported as `other_account`. For that, `match` also reads the other profiles' accounts, each with its own key and index; one that can't be read is skipped with a note.
 

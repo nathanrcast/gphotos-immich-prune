@@ -1,6 +1,6 @@
 # GX-03: CLI profiles and `accept_from`
 
-**Status:** IN REVIEW · **Wave:** 0 · **Depends on:** GX-01 · **Size:** M · **Risk:** H
+**Status:** DONE (live check pending maintainer) · **Wave:** 0 · **Depends on:** GX-01 · **Size:** M · **Risk:** H
 
 ## Goal
 `--profile alice` selects the right Google account, Immich account, cache and output folder together, and a person can opt in to accept copies held in named family accounts.
@@ -53,10 +53,10 @@
 - an export of a listed account without `--profile` is refused
 
 ## Acceptance
-- [ ] Copy only in Bob's account: `other_account` without the opt-in, trash with `owner=bob` with it.
-- [ ] A shared or not-owned item stays kept even when an accepted account has a perfect copy.
-- [ ] Without `--profile`, results equal GX-01's, unless `./profiles.ini` lists the export's account.
-- [ ] No key value appears in any output, error or file.
+- [x] Copy only in Bob's account: `other_account` without the opt-in, trash with `owner=bob` with it.
+- [x] A shared or not-owned item stays kept even when an accepted account has a perfect copy.
+- [x] Without `--profile`, results equal GX-01's, unless `./profiles.ini` lists the export's account.
+- [x] No key value appears in any output, error or file.
 
 ## Do not
 Use partner sharing as a source for another account's assets.

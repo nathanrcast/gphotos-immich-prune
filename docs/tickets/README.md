@@ -11,7 +11,7 @@ Plan: [`../extension_plan.md`](../extension_plan.md). Process and review: [`../w
 | [GX-02](GX-02-userscript-per-account-state.md) | Userscript: separate saved state per Google account | M | H | PR #6 | DONE |
 | [GX-22](GX-22-trash-log-completeness.md) | Userscript: the trash log never loses an entry | S | H | 02 | DONE |
 | [GX-23](GX-23-plan-owner-check.md) | Userscript: refuse plans without a verified Immich owner | S | H | 01, 22 | DONE |
-| [GX-03](GX-03-cli-profiles.md) | CLI profiles and `accept_from` | M | H | 01 | IN REVIEW |
+| [GX-03](GX-03-cli-profiles.md) | CLI profiles and `accept_from` | M | H | 01 | DONE |
 | [GX-04](GX-04-ci.md) | CI and PR template | S | – | – | DONE |
 | **Wave 1** | **Go/no-go** | | | | |
 | [GX-05](GX-05-skeleton-and-spike.md) | Skeleton and two-account spike [HUMAN] | M | – | 01, 02 | TODO |

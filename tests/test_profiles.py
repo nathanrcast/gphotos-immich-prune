@@ -989,6 +989,14 @@ class FirstUse(Case):
         self.assertEqual(self.match(), 0, self.stderr)
         self.assertNotIn(note, self.stdout)
 
+    def test_a_lookup_that_may_wait_is_announced_first(self):
+        self.api.down.add("bob-secret")
+        asking = "asking bob's server which Immich user the key belongs to"
+        self.assertEqual(self.cli("index", "--profile", "alice"), 0, self.stderr)
+        self.assertEqual(self.stdout.count(asking), 1)
+        self.assertLess(self.stdout.index(asking), self.stdout.index("note: couldn't ask"))
+        self.assertNotIn("asking alice's", self.stdout)
+
     def test_binding_an_accepted_account_compares_every_key_too(self):
         self.ini(section("alice", accept_from="bob"), section("bob"), section("carol"))
         self.assertEqual(self.cli("index", "--profile", "alice"), 0, self.stderr)
