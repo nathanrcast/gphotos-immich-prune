@@ -16,7 +16,7 @@ Found in the end-of-wave review, reproduced with stubs:
 ## Tasks
 1. `loadPlan` refuses a trash plan without a non-empty `immich.userId`. The message says to update the CLI and run `match` again.
 2. On load, log whose Immich account the plan rests on (name, or user id without a name), and how many items rest on another person's copy, per `owner`.
-3. The typed confirmation names that Immich account too, so a plan made with the wrong key is noticed before anything is sent.
+3. The typed confirmation names that Immich account too, so a plan made with the wrong key is noticed before anything is sent. Loading a plan clears a count typed for an earlier one.
 4. Tests, one per rule, for code that exists today: the five re-check rules (in a shared album, not owned, owner unknown, filename changed, `dedupKey` changed); the shared-album index in the export, including "index failed means unknown"; the 7-day plan limit; the `kind` check; Export albums leaving out shared albums.
 5. README § Upgrading: update the CLI as well as the userscript; plans from an older CLI are refused.
 

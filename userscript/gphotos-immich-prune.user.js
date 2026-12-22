@@ -776,6 +776,7 @@
   async function loadPlan(file) {
     plan = null;
     ui.confirm.disabled = true;
+    ui.confirm.value = '';
     ui.planOwner.textContent = '';
     const p = JSON.parse(await file.text());
     const t = readTokens();

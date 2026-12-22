@@ -945,6 +945,15 @@ test('a refused plan clears the one loaded before, and its owner line', async ()
   assert.match(app.log(), /load a plan first/);
 });
 
+test('a count typed for one plan does not confirm the next', async () => {
+  const app = await readyToTrash(['k1']);
+  app.tab.items.k2 = item('k2');
+  await app.loadPlan(planOf(['k2'], 'B'));
+  await app.press('Start trash');
+  assert.match(app.log(), /type 1 in the confirm box/);
+  assert.deepStrictEqual(app.tab.sent, []);
+});
+
 test('the Immich account of the plan is shown on load and at the confirmation', async () => {
   const app = await loadWith(() => {});
   const line = "Immich account of this plan: Alice. 0 item(s) rest on another person's copy.";
