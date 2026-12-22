@@ -64,6 +64,14 @@ class AlbumTests(unittest.TestCase):
         self.assertEqual(self.one([album()], [target(users=2)]).action, "skip")
         self.assertEqual(self.one([album()], [target(link=True)]).action, "skip")
 
+    def test_album_shared_after_first_copy_is_not_filled(self):
+        api, quiet = FakeApi(), lambda *_: None
+        albums.apply(self.db, self.build([album()], api.owned_albums()), api, quiet)
+        iid = api.albums[0]["id"]
+        for shared in (target(iid, users=2), target(iid, link=True)):
+            p = self.one([album()], [shared])
+            self.assertEqual((p.action, p.immich_id), ("skip", ""))
+
     def test_ambiguous_titles(self):
         self.assertEqual(self.one([album()], [target("i1"), target("i2")]).action, "skip")
         two = [album("g1"), album("g2")]

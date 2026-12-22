@@ -122,7 +122,10 @@ def build(db, albums, existing, only=(), exclude=()):
         elif not p.asset_ids:
             p.action, p.note = "skip", "none of its items are in Immich yet"
         elif mapped.get(p.key) in by_id:
-            p.action, p.immich_id = "add", mapped[p.key]
+            if _is_shared(by_id[mapped[p.key]]):
+                p.action, p.note = "skip", "its Immich album has been shared since the first copy; adding would expose private photos"
+            else:
+                p.action, p.immich_id = "add", mapped[p.key]
         elif not named:
             p.action = "create"
         elif len(named) > 1 or dup_titles[tk] > 1:
