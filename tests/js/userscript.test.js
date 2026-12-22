@@ -24,6 +24,8 @@ const libraryItem = (who) => [`${who}-key`, [null, 100, 100], TS, `${who}-dedup`
 function load(indexedDB = fakeIndexedDB()) {
   const page = fakeDom();
   // items: what fDcn4b knows by mediaKey; reject: makes Google refuse a call
+  // respond returns an HTTP status, 'lost' (no reply), 'garbled', 'no body', 'bad payload' or
+  // 'empty payload'; reject returns true or an error code
   const tab = { account: ALICE, sent: [], onSleep: null, respond: null, reject: null, confirm: true, asked: [], items: {}, signedOut: false };
   let who; // answers belong to whoever signed the request
   let asked; // payload of the request being answered
@@ -43,7 +45,10 @@ function load(indexedDB = fakeIndexedDB()) {
     yCLA7: () => ['token'],
     dnv2s: () => [[[[null, null, [['photos.zip', 'https://example.com/photos.zip', 1]]]]]],
   };
+  // the script's waits cost no real time: each timer moves its clock forward
+  let waited = 0;
   const context = {
+    Date: class extends Date { static now() { return super.now() + waited; } },
     console: { log() {}, error() {} },
     document: page.document, URL: page.URL, Blob: page.Blob,
     indexedDB, crypto: webcrypto, TextEncoder, AbortSignal, atob,
@@ -52,21 +57,29 @@ function load(indexedDB = fakeIndexedDB()) {
       get WIZ_global_data() { return tab.signedOut ? undefined : { SNlM0e: `at:${tab.account}`, FdrFJe: 's', cfb2h: 'b', oPEP7c: tab.account }; },
     },
     confirm: (msg) => { tab.asked.push(msg); return typeof tab.confirm === 'function' ? tab.confirm(msg) : tab.confirm; },
-    setTimeout: (fn) => setImmediate(() => { if (tab.onSleep) tab.onSleep(); fn(); }),
+    setTimeout: (fn, ms) => setImmediate(() => { waited += ms; if (tab.onSleep) tab.onSleep(); fn(); }),
     fetch: async (url, opts) => {
       const body = new URLSearchParams(opts.body);
       const [[[rpcid, payload]]] = JSON.parse(body.get('f.req'));
       tab.sent.push({ rpcid, at: body.get('at'), payload });
       asked = JSON.parse(payload);
       who = body.get('at').slice(3).split('@')[0];
-      const status = (tab.respond && tab.respond(rpcid)) || 200;
+      const reply = (tab.respond && tab.respond(rpcid)) || 200;
+      if (reply === 'lost') throw new Error('connection reset');
+      const status = typeof reply === 'string' ? 200 : reply;
       const refused = tab.reject && tab.reject(rpcid, asked);
-      const answer = refused ? [null, null, null, [3]] : [JSON.stringify(answers[rpcid]()), null, null, null];
+      const answer = refused ? [null, null, null, [refused === true ? 3 : refused]]
+        : reply === 'empty payload' ? [null, null, null, null]
+          : [reply === 'bad payload' ? '[' : JSON.stringify(answers[rpcid]()), null, null, null];
       const line = JSON.stringify([['wrb.fr', rpcid, ...answer]]);
-      return { status, ok: status === 200, text: async () => `)]}'\n\n${line}\n` };
+      const text = async () => {
+        if (reply === 'no body') throw new Error('stream interrupted');
+        return reply === 'garbled' ? '<html>' : `)]}'\n\n${line}\n`;
+      };
+      return { status, ok: status === 200, text };
     },
   };
-  const hooked = SCRIPT.replace(/\n}\)\(\);\s*$/, '\n  globalThis.__test = { run, api };\n})();\n');
+  const hooked = SCRIPT.replace(/\n}\)\(\);\s*$/, '\n  globalThis.__test = { run, api, storeFor };\n})();\n');
   assert.notStrictEqual(hooked, SCRIPT);
   vm.runInNewContext(hooked, context);
 
@@ -468,13 +481,13 @@ test('reset is not possible while a job runs', async () => {
 test('a trash plan picked during a run does not replace the running one', async () => {
   const app = await readyToTrash(['k1']);
   let picked;
-  app.tab.respond = (rpcid) => { if (rpcid === 'fDcn4b') picked = app.loadPlan(planOf(['k1', 'k9'], 'B')); };
+  app.tab.respond = (rpcid) => { if (rpcid === 'fDcn4b') picked = app.loadPlan(planOf(['k8', 'k9'], 'B')); };
   await app.press('Start trash');
   await picked;
   assert.strictEqual(app.page.downloads[0].data.planHash, 'A');
   app.page.input('type count to confirm').value = '0';
   await app.press('Start trash');
-  assert.match(app.log(), /type 1 in the confirm box/);
+  assert.match(app.log(), /type 2 in the confirm box/);
 });
 
 test('a download plan picked during a run does not replace the running one', async () => {
@@ -496,4 +509,386 @@ test('file names are sanitised', async () => {
   }
   assert.deepStrictEqual(app.page.downloads.map((d) => d.name),
     ['a.b-tag', 'alic', 'account', 'account'].map((n) => `trash-log-${n}.json`));
+});
+
+// ---------- trash log completeness ----------
+
+const sends = (app) => app.tab.sent.filter((c) => c.rpcid === 'XwAOJf');
+const calls = (app) => app.tab.sent.map((c) => c.rpcid);
+const entry = (app, id) => app.indexedDB.dump(nameFor(ALICE)).stores.trashlog.find((e) => e.mediaKey === id);
+const trash = async (app, n) => {
+  app.page.input('type count to confirm').value = String(n);
+  await app.press('Start trash');
+};
+// A second tab on the same database, with the same plan loaded and every item still passing.
+async function twoTabs(ids) {
+  const a = await readyToTrash(ids);
+  const b = load(a.indexedDB);
+  for (const id of ids) b.tab.items[id] = item(id);
+  await b.loadPlan(planOf(ids, 'A'));
+  b.page.input('type count to confirm').value = String(ids.length);
+  return [a, b];
+}
+// A reply lost on every send; `then` runs at each one.
+const loseTrashReplies = (app, then = () => {}) => {
+  app.tab.respond = (rpcid) => { if (rpcid === 'XwAOJf') { then(); return 'lost'; } };
+};
+
+test('the items are logged as unknown before the trash call goes out', async () => {
+  const app = await readyToTrash(['k1', 'k2']);
+  let during;
+  app.tab.respond = (rpcid) => { if (rpcid === 'XwAOJf') during = logOf(app); };
+  await app.press('Start trash');
+  assert.deepStrictEqual(during, [['k1', 'unknown'], ['k2', 'unknown']]);
+  assert.deepStrictEqual(logOf(app), [['k1', 'trashed'], ['k2', 'trashed']]);
+});
+
+for (let attempt = 1; attempt <= 6; attempt++) {
+  test(`a reply lost at attempt ${attempt}, then Stop, leaves every item sent in the log`, async () => {
+    const app = await readyToTrash(['k1', 'k2']);
+    loseTrashReplies(app, () => { if (sends(app).length === attempt) app.page.button('Stop').click(); });
+    await app.press('Start trash');
+    assert.strictEqual(sends(app).length, attempt);
+    assert.deepStrictEqual(logOf(app), [['k1', 'unknown'], ['k2', 'unknown']]);
+    assert.match(entry(app, 'k1').reason, /no clear reply: network: connection reset/);
+  });
+}
+
+for (const [name, reply] of [['a lost reply', 'lost'], ['HTTP 500', 500], ['HTTP 408', 408], ['an unreadable reply', 'garbled'],
+  ['a body that cannot be read', 'no body'], ['a payload that cannot be parsed', 'bad payload'], ['an empty payload', 'empty payload']]) {
+  test(`after ${name} the items are logged unknown and re-checked before the second send`, async () => {
+    const app = await readyToTrash(['k1', 'k2']);
+    let during;
+    app.tab.respond = (rpcid) => {
+      if (rpcid === 'fDcn4b' && sends(app).length === 1) during = during || entry(app, 'k1');
+      if (rpcid === 'XwAOJf' && sends(app).length === 1) return reply;
+    };
+    await app.press('Start trash');
+    assert.deepStrictEqual(calls(app), ['fDcn4b', 'fDcn4b', 'XwAOJf', 'fDcn4b', 'fDcn4b', 'XwAOJf']);
+    assert.match(during.reason, /no clear reply/);
+    assert.deepStrictEqual(logOf(app), [['k1', 'trashed'], ['k2', 'trashed']]);
+  });
+}
+
+test('HTTP 429 is sent again without a re-check', async () => {
+  const app = await readyToTrash(['k1']);
+  app.tab.respond = (rpcid) => { if (rpcid === 'XwAOJf' && sends(app).length === 1) return 429; };
+  await app.press('Start trash');
+  assert.deepStrictEqual(calls(app), ['fDcn4b', 'XwAOJf', 'XwAOJf']);
+  assert.deepStrictEqual(logOf(app), [['k1', 'trashed']]);
+});
+
+test('reads still retry a lost reply themselves', async () => {
+  const app = await readyToTrash(['k1']);
+  app.tab.respond = (rpcid) => { if (rpcid === 'fDcn4b' && app.tab.sent.length === 1) return 'lost'; };
+  await app.press('Start trash');
+  assert.deepStrictEqual(calls(app), ['fDcn4b', 'fDcn4b', 'XwAOJf']);
+});
+
+test('an item that fails the re-check after a lost reply stays unknown and is not sent again', async () => {
+  const app = await readyToTrash(['k1', 'k2']);
+  app.tab.respond = (rpcid) => {
+    if (rpcid !== 'XwAOJf' || sends(app).length !== 1) return undefined;
+    delete app.tab.items.k1; // Google did move it; the live site's answer for it is not known
+    return 'lost';
+  };
+  await app.press('Start trash');
+  assert.deepStrictEqual(sends(app).map((c) => JSON.parse(c.payload)[2]), [['k1-dedup', 'k2-dedup'], ['k2-dedup']]);
+  assert.deepStrictEqual(logOf(app), [['k1', 'unknown'], ['k2', 'trashed']]);
+  assert.match(app.log(), /trashed 1, skipped 0, failed 0, unknown 1/);
+  await trash(app, 1);
+  assert.strictEqual(sends(app).length, 2);
+  assert.deepStrictEqual(logOf(app), [['k1', 'unknown'], ['k2', 'trashed']]);
+});
+
+test('six lost replies end the run with the items unknown', async () => {
+  const app = await readyToTrash(['k1']);
+  loseTrashReplies(app);
+  await app.press('Start trash');
+  assert.strictEqual(sends(app).length, 6);
+  assert.match(app.log(), /error: XwAOJf failed after 6 attempts/);
+  assert.deepStrictEqual(logOf(app), [['k1', 'unknown']]);
+});
+
+test('unknown items come back as pending, are named, and are trashed once they pass the re-check', async () => {
+  const app = await readyToTrash(['k1', 'k2']);
+  loseTrashReplies(app, () => app.page.button('Stop').click());
+  await app.press('Start trash');
+  const later = load(app.indexedDB);
+  await later.loadPlan(planOf(['k1', 'k2'], 'A'));
+  assert.match(later.log(), /2 not yet processed/);
+  assert.match(later.log(), /2 item\(s\) are unknown[^\n]*\n[^\n]* k1\.jpg\n[^\n]* k2\.jpg/);
+  later.tab.items.k1 = item('k1'); // k1 was restored or never moved; k2 does not pass
+  await trash(later, 2);
+  assert.deepStrictEqual(logOf(later), [['k1', 'trashed'], ['k2', 'unknown']]);
+  assert.deepStrictEqual(sends(later).map((c) => JSON.parse(c.payload)[2]), [['k1-dedup']]);
+});
+
+test('a rejection after a lost reply does not turn unknown into failed', async () => {
+  const app = await readyToTrash(['k1']);
+  app.tab.respond = (rpcid) => { if (rpcid === 'XwAOJf' && sends(app).length === 1) return 'lost'; };
+  app.tab.reject = (rpcid) => rpcid === 'XwAOJf';
+  await app.press('Start trash');
+  assert.deepStrictEqual(logOf(app), [['k1', 'unknown']]);
+});
+
+test('after a lost reply, a rejected batch is retried only for the items that passed again', async () => {
+  const app = await readyToTrash(['k1', 'k2', 'k3']);
+  app.tab.respond = (rpcid) => {
+    if (rpcid !== 'XwAOJf' || sends(app).length !== 1) return undefined;
+    delete app.tab.items.k1;
+    return 'lost';
+  };
+  app.tab.reject = isBatch;
+  await app.press('Start trash');
+  assert.deepStrictEqual(sends(app).map((c) => JSON.parse(c.payload)[2].join()),
+    ['k1-dedup,k2-dedup,k3-dedup', 'k2-dedup,k3-dedup', 'k2-dedup', 'k3-dedup']);
+  assert.deepStrictEqual(logOf(app), [['k1', 'unknown'], ['k2', 'unknown'], ['k3', 'unknown']].map(([k, v]) => [k, k === 'k1' ? v : 'trashed']));
+});
+
+test('a call that was clearly not made leaves no unknown entry', async () => {
+  const app = await readyToTrash(['k1']);
+  app.tab.respond = (rpcid) => (rpcid === 'XwAOJf' ? 401 : undefined);
+  await app.press('Start trash');
+  assert.match(app.log(), /session problem/);
+  assert.deepStrictEqual(logOf(app), []);
+});
+
+test('two tabs with the same plan lose no trashed entry', async () => {
+  const [a, b] = await twoTabs(['k1', 'k2']);
+  await a.press('Start trash');
+  b.tab.items = {};
+  await b.press('Start trash');
+  assert.match(b.log(), /trashed 2, skipped 0/);
+  assert.deepStrictEqual(logOf(a), [['k1', 'trashed'], ['k2', 'trashed']]);
+});
+
+test('trashed is final when two tabs write at the same moment', async () => {
+  const indexedDB = fakeIndexedDB();
+  const [a, b] = await Promise.all([load(indexedDB).storeFor(ALICE), load(indexedDB).storeFor(ALICE)]);
+  for (const [i, status] of ['skipped', 'failed', 'unknown'].entries()) {
+    const id = `k${i}`;
+    await Promise.all([a.logSave([{ ...logged(id), status: 'trashed' }]), b.logSave([{ ...logged(id), status }])]);
+    assert.strictEqual(indexedDB.dump(nameFor(ALICE)).stores.trashlog[i].status, 'trashed', status);
+  }
+});
+
+const unsaved = (app) => app.page.downloads.filter((d) => d.name === 'trash-log-unsaved-alice.json');
+
+test('a log write that fails after the trash call stops the run and downloads the entries', async () => {
+  const ids = Array.from({ length: 26 }, (_, i) => `k${String(i).padStart(2, '0')}`);
+  const app = await readyToTrash(ids);
+  app.tab.respond = (rpcid) => { if (rpcid === 'XwAOJf') app.indexedDB.failWrites.add('trashlog'); };
+  await app.press('Start trash');
+  assert.strictEqual(sends(app).length, 1);
+  assert.strictEqual(calls(app).filter((c) => c === 'fDcn4b').length, 25);
+  assert.match(app.log(), /could not save the trash log: QuotaExceededError/);
+  assert.match(app.log(), /25 items were trashed but not logged/);
+  assert.match(app.log(), /error: QuotaExceededError/);
+  const [file] = unsaved(app);
+  assert.deepStrictEqual(file.data.entries.map((e) => [e.mediaKey, e.status]), ids.slice(0, 25).map((id) => [id, 'trashed']));
+  assert.deepStrictEqual([file.data.account, file.data.planHash], [ALICE, 'A']);
+});
+
+test('nothing is sent when the log cannot be written', async () => {
+  const app = await readyToTrash(['k1']);
+  app.indexedDB.failWrites.add('trashlog');
+  await app.press('Start trash');
+  assert.strictEqual(sends(app).length, 0);
+  assert.match(app.log(), /nothing more was sent/);
+});
+
+test('a failed write of an unknown entry still downloads it', async () => {
+  const app = await readyToTrash(['k1']);
+  app.tab.respond = (rpcid) => { if (rpcid === 'XwAOJf') { app.indexedDB.failWrites.add('trashlog'); return 'lost'; } };
+  await app.press('Start trash');
+  assert.strictEqual(sends(app).length, 1);
+  assert.deepStrictEqual(unsaved(app)[0].data.entries.map((e) => e.status), ['unknown']);
+});
+
+test('reset keeps everything if an entry changed after the download', async () => {
+  const skipped = { ...logged('gone'), status: 'skipped' };
+  const indexedDB = aliceProgress();
+  indexedDB.add(OLD, 'trashlog', skipped);
+  const app = load(indexedDB);
+  app.tab.confirm = (msg) => { if (/Check that/.test(msg)) indexedDB.add(OLD, 'trashlog', logged('gone')); return true; };
+  await app.press('Reset saved progress');
+  assert.match(app.log(), /trash log grew/);
+  assert.deepStrictEqual(indexedDB.dump(OLD).stores.trashlog, [logged('gone')]);
+});
+
+test('an entry another tab writes while reset runs is not lost', async () => {
+  const indexedDB = aliceProgress();
+  const other = await load(indexedDB).storeFor(ALICE);
+  const app = load(indexedDB);
+  let write;
+  app.tab.confirm = (msg) => {
+    // starts once the reset is past its last prompt
+    if (/Check that/.test(msg)) setImmediate(() => { write = other.logSave([logged('later')]); });
+    return true;
+  };
+  await app.press('Reset saved progress');
+  await write;
+  assert.ok(indexedDB.dump(OLD).stores.trashlog.some((e) => e.mediaKey === 'later') || /trash log grew/.test(app.log()));
+});
+
+test('a reset that cannot be written keeps everything, owner included', async () => {
+  const indexedDB = aliceProgress();
+  const before = indexedDB.dump(OLD);
+  indexedDB.failWrites.add('trashlog');
+  const app = load(indexedDB);
+  await app.press('Reset saved progress');
+  assert.match(app.log(), /error: QuotaExceededError/);
+  assert.deepStrictEqual(indexedDB.dump(OLD), before);
+});
+
+test('v0.4 and v0.5 log entries load unchanged and count as done', async () => {
+  const entries = ['trashed', 'skipped', 'failed'].map((status, i) => ({ ...logged(`k${i}`), status, reason: null, at: '2026-12-01T00:00:00.000Z' }));
+  const indexedDB = fakeIndexedDB();
+  seedOld(indexedDB, { account: ALICE, trashlog: entries });
+  const app = load(indexedDB);
+  await app.loadPlan(planOf(['k0', 'k1', 'k2']));
+  assert.match(app.log(), /3 items \(0 not yet processed\)/);
+  await app.press('Download log');
+  assert.deepStrictEqual(app.page.downloads[0].data.entries, entries);
+  assert.strictEqual(indexedDB.dump(OLD).version, 1);
+});
+
+test('a second tab sending again never downgrades a trashed entry, even in flight', async () => {
+  const [a, b] = await twoTabs(['k1']);
+  await a.press('Start trash');
+  let during;
+  b.tab.respond = (rpcid) => { if (rpcid === 'XwAOJf') during = logOf(b); };
+  await b.press('Start trash');
+  assert.deepStrictEqual(during, [['k1', 'trashed']]);
+});
+
+test('taking back an unsent mark leaves what another tab logged meanwhile', async () => {
+  const app = await readyToTrash(['k1']);
+  app.tab.respond = (rpcid) => {
+    if (rpcid !== 'XwAOJf') return undefined;
+    app.indexedDB.add(nameFor(ALICE), 'trashlog', logged('k1'));
+    return 401;
+  };
+  await app.press('Start trash');
+  assert.deepStrictEqual(logOf(app), [['k1', 'trashed']]);
+});
+
+test('taking back an unsent mark restores the earlier unknown entry', async () => {
+  const app = await readyToTrash(['k1']);
+  loseTrashReplies(app, () => app.page.button('Stop').click());
+  await app.press('Start trash');
+  const before = entry(app, 'k1');
+  app.tab.respond = (rpcid) => (rpcid === 'XwAOJf' ? 401 : undefined);
+  await trash(app, 1);
+  assert.deepStrictEqual(entry(app, 'k1'), before);
+});
+
+test('a failed write request still reports and downloads the unsaved entries', async () => {
+  const app = await readyToTrash(['k1']);
+  app.tab.respond = (rpcid) => { if (rpcid === 'XwAOJf') app.indexedDB.faults.failRequests.add('trashlog'); };
+  await app.press('Start trash');
+  assert.match(app.log(), /could not save the trash log: QuotaExceededError/);
+  assert.match(app.log(), /1 items were trashed but not logged/);
+  assert.match(app.log(), /error: QuotaExceededError/);
+  assert.deepStrictEqual(unsaved(app)[0].data.entries.map((e) => e.status), ['trashed']);
+});
+
+const pilot = async (app, n) => {
+  app.page.input('first N only (pilot)').value = String(n);
+  await trash(app, n);
+};
+const thirty = Array.from({ length: 30 }, (_, i) => `k${String(i).padStart(2, '0')}`);
+const sentKeys = (app) => sends(app).map((c) => JSON.parse(c.payload)[2]);
+// The first batch of 25 loses its reply and then no longer passes the re-check.
+async function stuckBatch() {
+  const app = await readyToTrash(thirty);
+  app.tab.respond = (rpcid) => {
+    if (rpcid !== 'XwAOJf' || sends(app).length !== 1) return undefined;
+    for (const id of thirty.slice(0, 25)) delete app.tab.items[id];
+    return 'lost';
+  };
+  await pilot(app, 25);
+  assert.match(app.log(), /trashed 0, skipped 0, failed 0, unknown 25/);
+  return app;
+}
+
+test('unknown items do not block the next pilot in the same tab', async () => {
+  const app = await stuckBatch();
+  await pilot(app, 10);
+  assert.deepStrictEqual(sentKeys(app)[1], thirty.slice(25).map((id) => `${id}-dedup`));
+});
+
+test('unknown items go last when the plan is loaded again', async () => {
+  const app = await stuckBatch();
+  const later = load(app.indexedDB);
+  for (const id of thirty.slice(25)) later.tab.items[id] = item(id);
+  await later.loadPlan(planOf(thirty, 'A'));
+  await pilot(later, 10);
+  assert.deepStrictEqual(sentKeys(later), [thirty.slice(25).map((id) => `${id}-dedup`)]);
+});
+
+test('an unknown item is retried from the same tab', async () => {
+  const app = await readyToTrash(['k1']);
+  loseTrashReplies(app, () => app.page.button('Stop').click());
+  await app.press('Start trash');
+  app.tab.respond = null;
+  await trash(app, 1);
+  assert.deepStrictEqual(logOf(app), [['k1', 'trashed']]);
+});
+
+test('an account change while the log is written stops the send', async () => {
+  const app = await readyToTrash(['k1']);
+  app.indexedDB.faults.onWrite = (store) => { if (store === 'trashlog') app.tab.account = BOB; };
+  await app.press('Start trash');
+  assert.strictEqual(sends(app).length, 0);
+  assert.match(app.log(), /account in this tab changed/);
+  assert.deepStrictEqual(logOf(app), []);
+});
+
+for (const code of [3, 5, 7, 9, 16]) {
+  test(`code ${code} says not done: a rejected single item is logged failed`, async () => {
+    const app = await readyToTrash(['k1']);
+    app.tab.reject = (rpcid) => rpcid === 'XwAOJf' && code;
+    await app.press('Start trash');
+    assert.deepStrictEqual(logOf(app), [['k1', 'failed']]);
+  });
+}
+
+test('a clear rejection of a batch is retried item by item without a re-check, and logged failed', async () => {
+  const app = await readyToTrash(['k1', 'k2']);
+  app.tab.reject = (rpcid, payload) => rpcid === 'XwAOJf' && (isBatch(rpcid, payload) || payload[2][0] === 'k2-dedup') && 9;
+  await app.press('Start trash');
+  assert.deepStrictEqual(calls(app), ['fDcn4b', 'fDcn4b', 'XwAOJf', 'XwAOJf', 'XwAOJf']);
+  assert.deepStrictEqual(logOf(app), [['k1', 'trashed'], ['k2', 'failed']]);
+});
+
+for (const code of [4, 13, 14]) {
+  test(`an unclear code ${code} for a single item leaves it unknown`, async () => {
+    const app = await readyToTrash(['k1']);
+    app.tab.reject = (rpcid) => rpcid === 'XwAOJf' && code;
+    await app.press('Start trash');
+    assert.deepStrictEqual(logOf(app), [['k1', 'unknown']]);
+    assert.ok(entry(app, 'k1').reason.includes(`no clear answer: XwAOJf rejected (${code})`));
+  });
+}
+
+test('an unclear code for a batch re-checks each item before its single send', async () => {
+  const app = await readyToTrash(['k1', 'k2']);
+  app.tab.reject = (rpcid, payload) => {
+    if (!isBatch(rpcid, payload)) return false;
+    delete app.tab.items.k1;
+    return 13;
+  };
+  await app.press('Start trash');
+  assert.deepStrictEqual(calls(app), ['fDcn4b', 'fDcn4b', 'XwAOJf', 'fDcn4b', 'fDcn4b', 'XwAOJf']);
+  assert.deepStrictEqual(sentKeys(app)[1], ['k2-dedup']);
+  assert.deepStrictEqual(logOf(app), [['k1', 'unknown'], ['k2', 'trashed']]);
+});
+
+test('an unclear code followed by a clear one stays unknown', async () => {
+  const app = await readyToTrash(['k1', 'k2']);
+  app.tab.reject = (rpcid, payload) => rpcid === 'XwAOJf' && (isBatch(rpcid, payload) ? 13 : 3);
+  await app.press('Start trash');
+  assert.deepStrictEqual(logOf(app), [['k1', 'unknown'], ['k2', 'unknown']]);
 });

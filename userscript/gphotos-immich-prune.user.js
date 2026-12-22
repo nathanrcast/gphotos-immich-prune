@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         gphotos-immich-prune
 // @namespace    https://github.com/nathanrcast/gphotos-immich-prune
-// @version      0.5.0
+// @version      0.6.0
 // @description  Export a Google Photos inventory, then move Immich-verified items to Google Trash. Trash from plan is the only action that changes Google; Download from plan only asks Google to build zips.
 // @license      MIT
 // @homepageURL  https://github.com/nathanrcast/gphotos-immich-prune
@@ -44,10 +44,19 @@
   const nowMs = () => Date.now();
 
   class AuthError extends Error {}
+  // Assumed to be gRPC status codes (unverified): only these say a write was not done.
+  const NOT_DONE_CODES = new Set([3, 5, 7, 9, 16]);
   class RpcRejected extends Error {
     constructor(rpcid, code) { super(`${rpcid} rejected (${code})`); this.rpcid = rpcid; this.code = code; }
+    get notDone() { return NOT_DONE_CODES.has(this.code); }
   }
+  // Some browser errors have a name and no message.
+  const describe = (e) => [e.name !== 'Error' && e.name, e.message].filter(Boolean).join(': ');
   class Stopped extends Error {}
+  // A write that may or may not have happened.
+  class Unclear extends Error {
+    constructor(why, attempt) { super(why); this.attempt = attempt; }
+  }
   class AccountChanged extends AuthError {}
 
   let stopRequested = false;
@@ -90,23 +99,38 @@
   }
 
   // Serial: every call waits for jitter first; callers never run in parallel.
-  async function rpc(rpcid, payload) {
+  // Reads retry anything. XwAOJf retries only a clear "not done" (429, refused session);
+  // any other missing or unreadable answer throws Unclear, and the caller re-checks first.
+  async function rpc(rpcid, payload, { first = 1, sending } = {}) {
+    const write = rpcid === 'XwAOJf';
     let tokens = onPinnedAccount(readTokens());
     let authRetried = false;
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    for (let attempt = first; attempt <= MAX_ATTEMPTS; attempt++) {
       checkStop();
       await jitter();
       onPinnedAccount(readTokens());
+      if (sending) {
+        await sending();
+        onPinnedAccount(readTokens());
+      }
+      const retry = async (why) => {
+        if (write) throw new Unclear(why, attempt);
+        await backoff(rpcid, attempt, why);
+      };
       let res;
       try {
         res = await rpcOnce(rpcid, payload, tokens);
       } catch (e) {
         if (e.name === 'AuthError') throw e;
-        await backoff(rpcid, attempt, `network: ${e.message}`);
+        await retry(`network: ${e.message}`);
         continue;
       }
-      if (res.status === 429 || res.status >= 500) {
+      if (res.status === 429) {
         await backoff(rpcid, attempt, `HTTP ${res.status}`);
+        continue;
+      }
+      if (res.status >= 500) {
+        await retry(`HTTP ${res.status}`);
         continue;
       }
       if (res.status === 400 || res.status === 401 || res.status === 403) {
@@ -118,25 +142,33 @@
         }
         throw new AuthError(`HTTP ${res.status} after re-reading tokens`);
       }
-      if (!res.ok) { await backoff(rpcid, attempt, `HTTP ${res.status}`); continue; }
-      const text = await res.text();
+      if (!res.ok) { await retry(`HTTP ${res.status}`); continue; }
+      let text;
+      try { text = await res.text(); } catch (e) {
+        if (write) throw new Unclear(`reply not read: ${e.message}`, attempt);
+        throw e;
+      }
       const line = text.split('\n').find((l) => l.includes('wrb.fr'));
       if (!line) {
+        if (write) throw new Unclear('no envelope', attempt);
         if (attempt >= 3) throw new AuthError(`no wrb.fr envelope for ${rpcid}; session may have expired`);
-        await backoff(rpcid, attempt, 'no envelope');
+        await retry('no envelope');
         continue;
       }
       let env;
-      try { env = JSON.parse(line)[0]; } catch (e) { await backoff(rpcid, attempt, 'unparseable'); continue; }
+      try { env = JSON.parse(line)[0]; } catch (e) { await retry('unparseable'); continue; }
       const payloadStr = env && env[2];
       if (payloadStr === null || payloadStr === undefined || payloadStr === '') {
         const st = env && env[5];
         const code = Array.isArray(st) ? st[0] : st;
         if (typeof code === 'number') throw new RpcRejected(rpcid, code);
-        await backoff(rpcid, attempt, 'empty payload');
+        await retry('empty payload');
         continue;
       }
-      return JSON.parse(payloadStr);
+      try { return JSON.parse(payloadStr); } catch (e) {
+        if (write) throw new Unclear('unreadable payload', attempt);
+        throw e;
+      }
     }
     throw new Error(`${rpcid} failed after ${MAX_ATTEMPTS} attempts`);
   }
@@ -218,7 +250,7 @@
       const f = d && d[0] && d[0][0] && d[0][0][0] && d[0][0][0][2] && d[0][0][0][2][0];
       return { fileName: f && f[0], downloadUrl: f && f[1], downloadSize: f && f[2] };
     }),
-    trash: (dedupKeys) => rpc('XwAOJf', [null, TRASH_ACTION, dedupKeys, 3]),
+    trash: (dedupKeys, opts) => rpc('XwAOJf', [null, TRASH_ACTION, dedupKeys, 3], opts),
   };
 
   // ---------- IndexedDB: one database per Google account ----------
@@ -270,23 +302,77 @@
     return openNamedDb(`${DB_NAME}:${hash.slice(0, 8).map((x) => x.toString(16).padStart(2, '0')).join('')}`);
   }
 
+  // trashed is final; unknown gives way only to trashed.
+  const rank = (e) => (e && { trashed: 2, unknown: 1 }[e.status]) || 0;
+
   function makeStore(d, account) {
     const os = (store, mode) => d.transaction(store, mode).objectStore(store);
+    // Resolves with what fn returned once the transaction has committed.
+    const write = (names, fn) => new Promise((res, rej) => {
+      const tx = d.transaction(names, 'readwrite');
+      const out = fn(tx);
+      tx.oncomplete = () => res(out);
+      // not onerror: tx.error is not set yet there, and abort always follows
+      tx.onabort = () => rej(tx.error || new Error('saving progress was aborted'));
+    });
+    // Reads and writes each trash-log entry inside one transaction, so two tabs cannot interleave.
+    const onLogged = (keys, fn) => write('trashlog', (tx) => {
+      const o = tx.objectStore('trashlog');
+      const out = [];
+      keys.forEach((key, i) => {
+        const rq = o.get(key);
+        rq.onsuccess = () => { out[i] = fn(o, rq.result, i); };
+      });
+      return out;
+    });
     const s = {
       account,
       get: (store, key) => wrap(os(store).get(key)),
       all: (store) => wrap(os(store).getAll()),
-      putMany: (store, vals) => new Promise((res, rej) => {
-        const tx = d.transaction(store, 'readwrite');
+      putMany: (store, vals) => write(store, (tx) => {
         const o = tx.objectStore(store);
         vals.forEach((v) => o.put(v));
-        tx.oncomplete = () => res();
-        tx.onerror = () => rej(tx.error);
-        tx.onabort = () => rej(tx.error || new Error('saving progress was aborted'));
       }),
       clear: (store) => wrap(os(store, 'readwrite').clear()),
       metaGet: async (k) => { const r = await s.get('meta', k); return r ? r.v : undefined; },
       metaSet: (k, v) => s.putMany('meta', [{ k, v }]),
+      // Returns the entry the log holds for each key afterwards.
+      logSave: (entries) => onLogged(entries.map((e) => e.mediaKey), (o, cur, i) => {
+        if (rank(entries[i]) < rank(cur)) return cur;
+        o.put(entries[i]);
+        return entries[i];
+      }),
+      // Written before a send; returns what logRetract needs if nothing turns out to be done.
+      logMark: (marks) => onLogged(marks.map((e) => e.mediaKey), (o, prev, i) => {
+        if (rank(marks[i]) < rank(prev)) return null;
+        o.put(marks[i]);
+        return { mark: marks[i], prev };
+      }),
+      logRetract: (undo) => onLogged(undo.map((u) => u.mark.mediaKey), (o, cur, i) => {
+        const { mark, prev } = undo[i];
+        if (!cur || cur.status !== mark.status || cur.at !== mark.at || cur.reason !== mark.reason) return;
+        if (prev) o.put(prev);
+        else o.delete(mark.mediaKey);
+      }),
+      // Empties the database in one transaction, unless the log holds something not in `seen`.
+      reset: async (seen) => {
+        const known = new Set(seen.map((e) => JSON.stringify(e)));
+        let grew = false;
+        try {
+          await write(['records', 'shared', 'meta', 'trashlog'], (tx) => {
+            const rq = tx.objectStore('trashlog').getAll();
+            rq.onsuccess = () => {
+              grew = rq.result.some((e) => !known.has(JSON.stringify(e)));
+              if (grew) { tx.abort(); return; }
+              for (const name of ['records', 'shared', 'meta', 'trashlog']) tx.objectStore(name).clear();
+              tx.objectStore('meta').put({ k: 'account', v: account });
+            };
+          });
+        } catch (e) {
+          if (grew) throw new Error('the trash log grew during the reset; nothing was deleted, press Reset again');
+          throw e;
+        }
+      },
     };
     return s;
   }
@@ -314,18 +400,16 @@
   async function doReset() {
     const s = await ensureAccount({ account: pinned });
     if (!confirm(`Delete the saved export/trash progress of ${s.account} in this browser?`)) return;
-    let saved = 0;
+    let saved = [];
     if ((await s.all('trashlog')).length) {
       const file = await downloadTrashLog(s);
-      saved = file.count;
-      if (!confirm(`Trash log with ${saved} entries sent to your downloads as ${file.name}. Check that you have that file: the saved log is deleted next. Cancel keeps everything.`)) {
+      saved = file.entries;
+      if (!confirm(`Trash log with ${saved.length} entries sent to your downloads as ${file.name}. Check that you have that file: the saved log is deleted next. Cancel keeps everything.`)) {
         log('reset cancelled; nothing was deleted');
         return;
       }
     }
-    if ((await s.all('trashlog')).length > saved) throw new Error('the trash log grew during the reset; nothing was deleted, press Reset again');
-    for (const name of ['records', 'shared', 'meta', 'trashlog']) await s.clear(name);
-    await s.metaSet('account', s.account);
+    await s.reset(saved);
     log('saved progress of this account cleared');
   }
 
@@ -699,14 +783,24 @@
     if (nowMs() - p.createdMs > PLAN_MAX_AGE_MS) throw new Error('plan is older than 7 days; run `match` again');
     if (p.account !== t.account) throw new Error('plan is for a different Google account; refusing');
     plan = p;
-    const done = new Set((await s.all('trashlog')).map((x) => x.mediaKey));
-    plan.pending = p.items.filter((i) => !done.has(i.mediaKey));
+    const entries = await s.all('trashlog');
+    const done = new Set(entries.filter((x) => x.status !== 'unknown').map((x) => x.mediaKey));
+    plan.unsure = new Set(entries.filter((x) => x.status === 'unknown').map((x) => x.mediaKey));
+    plan.pending = unknownLast(p.items.filter((i) => !done.has(i.mediaKey)), plan.unsure);
+    const unknown = plan.pending.filter((i) => plan.unsure.has(i.mediaKey));
     ui.confirm.disabled = false;
     log(`plan loaded: ${p.items.length} items (${plan.pending.length} not yet processed). First 20 files:`);
     plan.pending.slice(0, 20).forEach((i) => log('  ' + i.fileName));
+    if (unknown.length) {
+      log(`${unknown.length} item(s) are unknown: an earlier trash call got no clear answer. Look for them in Google Photos \u2192 Trash. They are not done, and each is re-checked before it is sent again:`);
+      unknown.forEach((i) => log('  ' + i.fileName));
+    }
     log('Trashing also takes items out of their Google albums. To copy albums to Immich, run "Export albums" first.');
     log('Type the number of items to trash in the confirm box, then press "Start trash".');
   }
+
+  // Unknown items may never pass again; kept at the end they cannot fill every "first N" pilot.
+  const unknownLast = (items, unsure) => [...items].sort((a, b) => unsure.has(a.mediaKey) - unsure.has(b.mediaKey));
 
   function trashTarget() {
     const n = parseInt(ui.firstN.value, 10);
@@ -725,6 +819,78 @@
     return null;
   }
 
+  // Every write of one run to the trash log; `status` is what the log ended up holding.
+  function trashBook(s, p) {
+    const status = new Map();
+    return {
+      status,
+      async save(entries) {
+        try {
+          (await s.logSave(entries)).forEach((e) => status.set(e.mediaKey, e.status));
+        } catch (err) {
+          log(`could not save the trash log: ${describe(err)}`);
+          const n = entries.filter((e) => e.status === 'trashed').length;
+          if (n) log(`${n} items were trashed but not logged`);
+          const name = `trash-log-unsaved-${fileTag(s.account)}.json`;
+          download(name, { version: VERSION, account: s.account, planHash: p.inventoryHash, entries });
+          log(`${entries.length} unsaved entries sent to your downloads as ${name}: keep that file. The run is stopped.`);
+          throw err;
+        }
+      },
+      // Logged as unknown before the send, so a closed tab or a lost reply leaves a trace.
+      async mark(items) {
+        try {
+          return (await s.logMark(items.map((i) => logEntry(i, 'unknown', 'sent, no reply recorded')))).filter(Boolean);
+        } catch (err) {
+          log(`could not save the trash log: ${describe(err)}; nothing more was sent`);
+          throw err;
+        }
+      },
+      async retract(undo) {
+        try { await s.logRetract(undo); }
+        catch (err) { log(`could not update the trash log: ${describe(err)}; items that were not sent stay logged as unknown`); }
+      },
+    };
+  }
+
+  // The items that may be sent again after a call without a clear answer.
+  async function stillPassing(items) {
+    const again = [];
+    for (const g of items) {
+      const why = await recheck(g);
+      if (why) log(`${g.fileName} stays unknown, not sent again: ${why}`);
+      else again.push(g);
+    }
+    return again;
+  }
+
+  // Trashes items that have just passed the re-check. After a missing answer they are logged
+  // as unknown and re-checked, and only those that pass again are sent again.
+  async function trashItems(items, book) {
+    let go = items, first = 1;
+    while (go.length) {
+      let undo;
+      try {
+        await api.trash(go.map((g) => g.dedupKey), { first, sending: async () => { undo = undo || await book.mark(go); } });
+      } catch (e) {
+        if (!(e instanceof Unclear)) {
+          if (e instanceof RpcRejected && !e.notDone) await book.save(go.map((g) => logEntry(g, 'unknown', `no clear answer: ${e.message}`)));
+          else if (undo) await book.retract(undo);
+          e.sent = go;
+          throw e;
+        }
+        await book.save(go.map((g) => logEntry(g, 'unknown', `no clear reply: ${e.message}`)));
+        if (e.attempt >= MAX_ATTEMPTS) throw new Error(`XwAOJf failed after ${MAX_ATTEMPTS} attempts (${e.message})`);
+        await backoff('XwAOJf', e.attempt, e.message);
+        first = e.attempt + 1;
+        go = await stillPassing(go);
+        continue;
+      }
+      await book.save(go.map((g) => logEntry(g, 'trashed')));
+      return;
+    }
+  }
+
   async function doTrash() {
     if (!plan) throw new Error('load a plan first');
     const p = plan; // a file picked during the run must not swap it
@@ -735,42 +901,35 @@
     if (t.account !== p.account) throw new Error('account changed since the plan was loaded');
     const todo = p.pending.slice(0, n);
     log(`trashing ${todo.length} item(s) in batches of up to ${TRASH_BATCH}; items go to Google Trash only`);
-    let ok = 0, skipped = 0, failed = 0;
-    const processed = new Set();
+    const book = trashBook(s, p);
+    const count = (status) => [...book.status.values()].filter((v) => v === status).length;
+    const tally = () => `trashed ${count('trashed')}, skipped ${count('skipped')}, failed ${count('failed')}, unknown ${count('unknown')}`;
     try {
       for (let i = 0; i < todo.length; i += TRASH_BATCH) {
         checkStop();
-        const batch = todo.slice(i, i + TRASH_BATCH);
         const go = [];
-        const entries = [];
-        try {
-          for (const it of batch) {
-            const why = await recheck(it);
-            if (why) { skipped++; entries.push(logEntry(it, 'skipped', why)); } else go.push(it);
-          }
-          if (go.length) {
-            try {
-              await api.trash(go.map((g) => g.dedupKey));
-              go.forEach((g) => { ok++; entries.push(logEntry(g, 'trashed')); });
-            } catch (e) {
-              if (!(e instanceof RpcRejected)) throw e;
-              for (const g of go) {
-                try { await api.trash([g.dedupKey]); ok++; entries.push(logEntry(g, 'trashed')); }
-                catch (e2) { if (!(e2 instanceof RpcRejected)) throw e2; failed++; entries.push(logEntry(g, 'failed', e2.message)); }
-              }
-            }
-          }
-        } finally {
-          // also after Stop or an error: what was already trashed must be in the log
-          await s.putMany('trashlog', entries);
-          entries.forEach((e) => processed.add(e.mediaKey));
+        for (const it of todo.slice(i, i + TRASH_BATCH)) {
+          const why = await recheck(it);
+          if (why) await book.save([logEntry(it, 'skipped', why)]); else go.push(it);
         }
-        setStatus(`trash: ${Math.min(i + TRASH_BATCH, todo.length)}/${todo.length} (trashed ${ok}, skipped ${skipped}, failed ${failed})`);
+        try {
+          await trashItems(go, book);
+        } catch (e) {
+          if (!(e instanceof RpcRejected)) throw e;
+          for (const g of e.sent) {
+            if (!e.notDone && !(await stillPassing([g])).length) continue;
+            try { await trashItems([g], book); }
+            catch (e2) { if (!(e2 instanceof RpcRejected)) throw e2; await book.save([logEntry(g, 'failed', e2.message)]); }
+          }
+        }
+        setStatus(`trash: ${Math.min(i + TRASH_BATCH, todo.length)}/${todo.length} (${tally()})`);
       }
     } finally {
-      p.pending = p.pending.filter((x) => !processed.has(x.mediaKey));
+      book.status.forEach((v, key) => (v === 'unknown' ? p.unsure.add(key) : p.unsure.delete(key)));
+      p.pending = unknownLast(p.pending.filter((x) => (book.status.get(x.mediaKey) || 'unknown') === 'unknown'), p.unsure);
+      if (count('unknown')) log(`${count('unknown')} item(s) are unknown (they may or may not be in Trash). Look in Google Photos \u2192 Trash; "Download log" lists them.`);
     }
-    log(`trash run finished: trashed ${ok}, skipped ${skipped}, failed ${failed}. Trash is recoverable for 60 days; nothing was emptied.`);
+    log(`trash run finished: ${tally()}. Trash is recoverable for 60 days; nothing was emptied.`);
     await downloadTrashLog(s, p);
   }
   const logEntry = (it, status, reason) => ({ mediaKey: it.mediaKey, dedupKey: it.dedupKey, fileName: it.fileName, status, reason: reason || null, at: new Date().toISOString() });
@@ -779,7 +938,7 @@
     const entries = await s.all('trashlog');
     download(name, { version: VERSION, account: s.account,
       planHash: p && p.account === s.account ? p.inventoryHash : null, entries });
-    return { name, count: entries.length };
+    return { name, entries };
   }
 
   // ---------- download from plan (creates Google zips; changes nothing in the library) ----------
@@ -902,7 +1061,7 @@
     catch (e) {
       if (e instanceof Stopped) { setStatus('stopped; progress is saved, press the button again to resume'); log('stopped'); }
       else if (e instanceof AuthError) { setStatus('PAUSED: reload this tab, then press the button again'); log(`session problem: ${e.message}. Reload the tab; progress is saved and resumes from the cursor.`); }
-      else { setStatus('error'); log(`error: ${e.message}`); console.error(e); }
+      else { setStatus('error'); log(`error: ${describe(e)}`); console.error(e); }
     } finally {
       pinned = undefined;
       busy = false;

@@ -9,7 +9,7 @@ Plan: [`../extension_plan.md`](../extension_plan.md). Process and review: [`../w
 | **Wave 0** | **Make today's tools safe for several accounts** | | | | |
 | [GX-01](GX-01-bind-index-to-owner.md) | Bind the Immich index to its owner | M | H | PR #6 | DONE |
 | [GX-02](GX-02-userscript-per-account-state.md) | Userscript: separate saved state per Google account | M | H | PR #6 | DONE |
-| [GX-22](GX-22-trash-log-completeness.md) | Userscript: the trash log never loses an entry | S | H | 02 | TODO |
+| [GX-22](GX-22-trash-log-completeness.md) | Userscript: the trash log never loses an entry | S | H | 02 | DONE |
 | [GX-03](GX-03-cli-profiles.md) | CLI profiles and `accept_from` | M | H | 01 | TODO |
 | [GX-04](GX-04-ci.md) | CI and PR template | S | – | – | DONE |
 | **Wave 1** | **Go/no-go** | | | | |

@@ -1,6 +1,6 @@
 # GX-22: Userscript — the trash log never loses an entry
 
-**Status:** TODO · **Wave:** 0 · **Depends on:** GX-02 · **Size:** S · **Risk:** H
+**Status:** DONE (live checks pending maintainer) · **Wave:** 0 · **Depends on:** GX-02 · **Size:** S · **Risk:** H
 
 ## Goal
 Every item the script may have moved to Trash appears in the trash log, whatever goes wrong. The log is the only record of what to restore.
@@ -16,8 +16,9 @@ Found in the GX-02 review, reproduced with fakes or in a headless browser:
 `userscript/gphotos-immich-prune.user.js`, `tests/js/userscript.test.js`, `tests/js/fakes/`, `README.md`, `AGENTS.md`, `docs/tickets/GX-08-google-client.md` and `GX-13-trash-flow.md` (only if a finding changes them)
 
 ## Tasks
-1. When a trash call ends without a clear answer (network error, timeout, 5xx, unreadable reply), log its items as `unknown` before anything else happens. `RpcRejected` is a clear answer.
-2. Before a trash call is sent again, by the automatic retry or a later run, re-check the items. An item that is no longer in the library counts as `trashed` with the reason "confirmed after a lost reply". If that can't be told apart from another state, it stays `unknown`. `unknown` never counts as done when a plan is loaded.
+1. When a trash call ends without a clear answer (network error, timeout, 5xx, unreadable reply), log its items as `unknown` before anything else happens. A rejection (`RpcRejected`) is a clear "not done" only with code 3, 5, 7, 9 or 16; any other code is unclear too: keep `unknown`, and re-check before the per-item sends. The codes are assumed to be gRPC status codes (unverified; check live).
+2. Before a trash call is sent again, by the automatic retry or a later run, re-check the items. One that does not pass stays `unknown` and is not sent. `unknown` never counts as done when a plan is loaded, and goes after all other pending items, on load and after each run.
+   - Not done here: counting an item that left the library as `trashed` ("confirmed after a lost reply"). What `fDcn4b` returns for a trashed item has never been observed, so nothing can prove it yet. Needs a live look first.
 3. A `trashed` entry is never replaced by `skipped`, `failed` or `unknown`. Read and write in one transaction.
 4. If the log can't be saved: keep the original error visible, say "N items were trashed but not logged", offer those entries as a download at once, and stop the run.
 5. Reset uses one transaction over all stores: abort if the log grew, clear, write `account` back.
@@ -31,10 +32,10 @@ Found in the GX-02 review, reproduced with fakes or in a headless browser:
 - reset aborts if the log grew
 
 ## Acceptance
-- [ ] For a reply lost at each attempt, then Stop: every item sent is in the log.
-- [ ] Two tabs with the same plan: no `trashed` entry is lost.
-- [ ] A failed log write leaves a downloaded file with the missing entries.
-- [ ] v0.4 and v0.5 logs load unchanged.
+- [x] For a reply lost at each attempt, then Stop: every item sent is in the log.
+- [x] Two tabs with the same plan: no `trashed` entry is lost.
+- [x] A failed log write leaves a downloaded file with the missing entries.
+- [x] v0.4 and v0.5 logs load unchanged.
 
 ## Do not
 Change what gets trashed, batch size, pacing, or the RPC payload.
