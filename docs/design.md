@@ -59,6 +59,10 @@ Trash only if an Immich asset matches, is not trashed/offline, and is at least a
 - Before each batch (≤ 25 items) re-fetches item info and drops any item now in a shared album or not owned.
 - Never calls empty-trash or permanent delete. Log records every trashed key for restore (`XwAOJf` restore path).
 
+## Album copy (`albums`)
+
+Userscript "Export albums" writes `google-albums.json` (non-shared, no shared link), resumable per album. Filenames come from the library records by dedupKey, else batch info. The CLI matches items against the same Immich index, reuses or creates the album, and adds assets; dry run unless `--apply`. Items Immich lacks go to a normal `download-plan.json`, so a from-scratch copy is: download, import, re-run. Shared albums are a later step.
+
 ## Verification
 
 1. `python3 -m unittest` in the repo.

@@ -17,3 +17,6 @@ google-inventory*.json
 missing.csv
 download-plan.json
 download-log.json
+google-albums*.json
+albums.csv
+album-items.csv
