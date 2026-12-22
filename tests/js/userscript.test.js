@@ -20,25 +20,41 @@ const TS = Date.UTC(YEAR, 5, 1);
 // One library item per account, in the positions parseLibraryItem reads.
 const libraryItem = (who) => [`${who}-key`, [null, 100, 100], TS, `${who}-dedup`, 0, null, null, [], {}];
 
+// Page ids are indexes into `pages`.
+const paged = (pages, id, make) => {
+  const n = id || 0;
+  return [pages[n].map(make), n + 1 < pages.length ? n + 1 : null];
+};
+
 // Loads the script into its own context. `tab` is what the Google Photos page exposes.
 function load(indexedDB = fakeIndexedDB()) {
   const page = fakeDom();
   // items: what fDcn4b knows by mediaKey; reject: makes Google refuse a call
   // respond returns an HTTP status, 'lost' (no reply), 'garbled', 'no body', 'bad payload' or
   // 'empty payload'; reject returns true or an error code
-  const tab = { account: ALICE, sent: [], onSleep: null, respond: null, reject: null, confirm: true, asked: [], items: {}, signedOut: false };
+  // albums, links, albumItems: pages of what Google lists; `ext` overrides an fDcn4b reply
+  const tab = { albums: [[]], links: [[]], albumItems: {}, ext: {}, account: ALICE, sent: [], onSleep: null, respond: null, reject: null, confirm: true, asked: [], items: {}, signedOut: false };
   let who; // answers belong to whoever signed the request
   let asked; // payload of the request being answered
   const answers = {
     lcxiM: () => [[libraryItem(who)], null, null],
-    Z5xsfc: () => [[], null],
-    F2A0H: () => [[], null],
+    Z5xsfc: () => paged(tab.albums, asked[0], (a) => {
+      const ext = [];
+      ext[1] = a.title || a.key; ext[4] = !!a.shared;
+      return [a.key, { 72930366: ext }];
+    }),
+    F2A0H: () => paged(tab.links, asked[0], (key) => { const l = []; l[6] = key; return l; }),
+    snAcKc: () => {
+      const [first, next] = paged(tab.albumItems[asked[0]] || [[]], asked[1], (i) => [i.mediaKey, null, TS, i.dedupKey]);
+      return [null, first, next];
+    },
     EWgK9e: () => [[null, [[`${who}-key`, [null, null, null, `${who}.jpg`, null, null, null, null, null, 10]]]]],
     fDcn4b: () => {
       const item = tab.items[asked[0]];
       if (!item) return [[]];
       const x = [];
       x[0] = asked[0]; x[2] = item.fileName; x[11] = item.dedupKey; x[27] = [1];
+      for (const [k, v] of Object.entries(tab.ext)) x[k] = v;
       return [x];
     },
     XwAOJf: () => [],
@@ -126,6 +142,7 @@ const aliceProgress = () => {
 
 const trashPlan = (account) => ({
   version: 1, kind: 'trash', account, createdMs: Date.now(), inventoryHash: 'h',
+  immich: { userId: 'alice-id', userName: 'Alice' },
   items: [{ mediaKey: 'k1', dedupKey: 'd1', fileName: 'one.jpg' }],
 });
 const downloadPlan = (account) => ({
@@ -891,4 +908,209 @@ test('an unclear code followed by a clear one stays unknown', async () => {
   app.tab.reject = (rpcid, payload) => rpcid === 'XwAOJf' && (isBatch(rpcid, payload) ? 13 : 3);
   await app.press('Start trash');
   assert.deepStrictEqual(logOf(app), [['k1', 'unknown'], ['k2', 'unknown']]);
+});
+
+// ---------- plans and their Immich owner ----------
+
+const loadWith = async (change) => {
+  const app = load();
+  const p = planOf(['k1']);
+  change(p);
+  await app.loadPlan(p);
+  return app;
+};
+const refused = (app, why) => {
+  assert.match(app.log(), why);
+  assert.strictEqual(app.page.input('type count to confirm').disabled, true);
+  assert.doesNotMatch(app.log(), /plan loaded/);
+};
+
+for (const [name, immich] of [['no immich field', undefined], ['no user id', { userName: 'Alice' }],
+  ['an empty user id', { userId: '', userName: 'Alice' }], ['a user id that is not text', { userId: true }]]) {
+  test(`a trash plan with ${name} is refused`, async () => {
+    const app = await loadWith((p) => { p.immich = immich; });
+    refused(app, /plan refused: plan has no Immich owner.*Update the CLI and run `match` again/);
+    app.page.input('type count to confirm').value = '1';
+    await app.press('Start trash');
+    assert.match(app.log(), /load a plan first/);
+    assert.deepStrictEqual(app.tab.sent, []);
+  });
+}
+
+test('a refused plan clears the one loaded before, and its owner line', async () => {
+  const app = await loadWith(() => {});
+  await app.loadPlan({ ...planOf(['k1']), immich: undefined });
+  assert.ok(!app.page.texts().some((t) => /Immich account of this plan/.test(t)));
+  await app.press('Start trash');
+  assert.match(app.log(), /load a plan first/);
+});
+
+test('the Immich account of the plan is shown on load and at the confirmation', async () => {
+  const app = await loadWith(() => {});
+  const line = "Immich account of this plan: Alice. 0 item(s) rest on another person's copy.";
+  assert.ok(app.page.texts().includes(line));
+  assert.ok(app.log().includes(line));
+  assert.match(app.log(), /Check that Alice is the right Immich account/);
+  await app.press('Start trash');
+  assert.match(app.log(), /type 1 in the confirm box to proceed \(Immich account of this plan: Alice\)/);
+});
+
+test('a plan without a user name shows the user id', async () => {
+  const app = await loadWith((p) => { p.immich = { userId: 'alice-id', userName: null }; });
+  assert.match(app.log(), /Immich account of this plan: user alice-id\./);
+});
+
+test('items resting on another copy are counted per owner, as text', async () => {
+  const app = load();
+  const p = planOf(['k1', 'k2', 'k3', 'k4']);
+  p.immich.userName = '<b>Alice</b>';
+  Object.assign(p.items[0], { owner: '' });
+  Object.assign(p.items[1], { owner: '<img src=x>' });
+  Object.assign(p.items[2], { owner: '<img src=x>' });
+  Object.assign(p.items[3], { owner: 'Bob' });
+  await app.loadPlan(p);
+  assert.ok(app.page.texts().includes("Immich account of this plan: <b>Alice</b>. 3 item(s) rest on another person's copy (<img src=x>: 2, Bob: 1)."));
+  assert.doesNotMatch(SCRIPT, /innerHTML|insertAdjacentHTML|outerHTML/);
+});
+
+test('a plan older than 7 days is refused, a younger one loads', async () => {
+  const week = 7 * 24 * 3600 * 1000;
+  refused(await loadWith((p) => { p.createdMs -= week + 60000; }), /plan refused: plan is older than 7 days/);
+  assert.match((await loadWith((p) => { p.createdMs -= week - 60000; })).log(), /plan loaded/);
+});
+
+test('only a trash plan loads as one', async () => {
+  for (const kind of ['download', 'albums', '']) {
+    refused(await loadWith((p) => { p.kind = kind; }), /plan refused: not a valid plan\.json/);
+  }
+});
+
+test('a download plan needs no Immich owner', async () => {
+  const app = load();
+  await app.loadDownloadPlan(downloadPlan(ALICE));
+  assert.match(app.log(), /download plan loaded/);
+});
+
+// ---------- the live re-check ----------
+
+// The fDcn4b reply positions: file name 2, albums 19, dedupKey 11, source 27.
+const albumRef = (shared) => { const ext = []; ext[4] = shared; return ['album', { 72930366: ext }]; };
+for (const [name, ext, reason] of [
+  ['in a shared album', { 19: [albumRef(false), albumRef(true)] }, 'in shared album'],
+  ['added by someone else to a shared album', { 27: [3] }, 'not owned'],
+  ['shared by a partner', { 27: [4] }, 'not owned'],
+  ['of unknown owner', { 27: undefined }, 'owner unknown'],
+  ['renamed', { 2: 'other.jpg' }, 'filename changed'],
+  ['with another dedupKey', { 11: 'other' }, 'dedupKey changed'],
+]) {
+  test(`an item ${name} is skipped by the re-check`, async () => {
+    const app = await readyToTrash(['k1']);
+    app.tab.ext = ext;
+    await app.press('Start trash');
+    assert.strictEqual(sends(app).length, 0);
+    assert.strictEqual(entry(app, 'k1').reason, reason);
+    assert.strictEqual(entry(app, 'k1').status, 'skipped');
+  });
+}
+
+test('an item only in an album that is not shared passes the re-check', async () => {
+  const app = await readyToTrash(['k1']);
+  app.tab.ext = { 19: [albumRef(false)] };
+  await app.press('Start trash');
+  assert.deepStrictEqual(logOf(app), [['k1', 'trashed']]);
+});
+
+for (const [name, field, reason] of [['dedupKey', 'dedupKey', 'dedupKey changed'], ['file name', 'fileName', 'filename changed']]) {
+  test(`an item with no ${name} in the plan or in the reply is skipped`, async () => {
+    const app = load();
+    const p = planOf(['k1']);
+    p.items[0][field] = null; // Google's reply carries null for a missing value
+    app.tab.items.k1 = p.items[0];
+    await app.loadPlan(p);
+    await trash(app, 1);
+    assert.strictEqual(sends(app).length, 0);
+    assert.strictEqual(entry(app, 'k1').reason, reason);
+  });
+}
+
+test('an item whose re-check is rejected is skipped', async () => {
+  const app = await readyToTrash(['k1']);
+  app.tab.reject = (rpcid) => rpcid === 'fDcn4b';
+  await app.press('Start trash');
+  assert.strictEqual(sends(app).length, 0);
+  assert.strictEqual(entry(app, 'k1').reason, 'recheck rejected');
+});
+
+// ---------- the shared-album index ----------
+
+// Exports Alice's one library item and returns its inSharedAlbum.
+const exported = async (setup) => {
+  const app = load();
+  setup(app.tab);
+  await app.export();
+  return app.page.downloads[0].data.records[0].inSharedAlbum;
+};
+const same = { mediaKey: 'alice-key', dedupKey: 'x' };
+const copy = { mediaKey: 'x', dedupKey: 'alice-dedup' };
+const other = { mediaKey: 'x', dedupKey: 'y' };
+const sharedAlbum = (items) => (tab) => { tab.albums = [[{ key: 'a1', shared: true }]]; tab.albumItems.a1 = [items]; };
+
+test('an item in no shared album is exported as not shared', async () => {
+  assert.strictEqual(await exported(sharedAlbum([other])), false);
+  assert.strictEqual(await exported((tab) => { sharedAlbum([same])(tab); tab.albums[0][0].shared = false; }), false);
+});
+
+test('a shared album item is flagged by mediaKey', async () => {
+  assert.strictEqual(await exported(sharedAlbum([same])), true);
+});
+
+test('a shared album item is flagged by dedupKey', async () => {
+  assert.strictEqual(await exported(sharedAlbum([copy])), true);
+});
+
+test('every page of albums and of album items is read', async () => {
+  assert.strictEqual(await exported((tab) => {
+    tab.albums = [[{ key: 'a0' }], [{ key: 'a1', shared: true }]];
+    tab.albumItems.a1 = [[other], [copy]];
+  }), true);
+});
+
+test('items behind a shared link are flagged, on every page of links', async () => {
+  assert.strictEqual(await exported((tab) => { tab.links = [['l0'], ['l1']]; tab.albumItems.l1 = [[copy]]; }), true);
+});
+
+test('a shared link to a single item flags that item', async () => {
+  const flagged = await exported((tab) => {
+    tab.links = [['alice-key']];
+    tab.reject = (rpcid) => rpcid === 'snAcKc';
+  });
+  assert.strictEqual(flagged, true);
+});
+
+for (const [name, setup] of [
+  ['a shared album', sharedAlbum([other])],
+  ['a linked album', (tab) => { tab.albums = [[{ key: 'a1' }]]; tab.links = [['a1']]; }],
+]) {
+  test(`membership is unknown when ${name} cannot be read`, async () => {
+    assert.strictEqual(await exported((tab) => { setup(tab); tab.reject = (rpcid) => rpcid === 'snAcKc'; }), null);
+  });
+}
+
+test('a shared-album index older than an hour is built again', async () => {
+  const app = load();
+  await app.export();
+  const st = app.indexedDB.dump(nameFor(ALICE)).stores.meta.find((m) => m.k === 'shared');
+  app.indexedDB.add(nameFor(ALICE), 'meta', { k: 'shared', v: { ...st.v, finishedAt: st.v.finishedAt - 3600 * 1000 - 60000 } });
+  sharedAlbum([same])(app.tab);
+  await app.export();
+  assert.strictEqual(app.page.downloads[1].data.records[0].inSharedAlbum, true);
+});
+
+test('Export albums leaves out shared and linked albums', async () => {
+  const app = load();
+  app.tab.albums = [[{ key: 'own' }, { key: 'shared', shared: true }, { key: 'linked' }]];
+  app.tab.links = [['linked']];
+  await app.press('Export albums');
+  assert.deepStrictEqual(app.page.downloads[0].data.albums.map((a) => a.mediaKey), ['own']);
+  assert.deepStrictEqual(app.tab.sent.filter((c) => c.rpcid === 'snAcKc').map((c) => JSON.parse(c.payload)[0]), ['own']);
 });
