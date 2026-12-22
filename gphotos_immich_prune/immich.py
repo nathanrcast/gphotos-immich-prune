@@ -2,6 +2,7 @@ import json
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
@@ -12,9 +13,12 @@ class ImmichError(Exception):
     pass
 
 
+def env_config():
+    return os.environ.get("IMMICH_URL", "").rstrip("/"), os.environ.get("IMMICH_API_KEY", "")
+
+
 def _config():
-    url = os.environ.get("IMMICH_URL", "").rstrip("/")
-    key = os.environ.get("IMMICH_API_KEY", "")
+    url, key = env_config()
     if not url or not key:
         raise ImmichError("set IMMICH_URL and IMMICH_API_KEY in the environment")
     return url, key
@@ -47,6 +51,25 @@ def _request(method, url, key, body=None, retries=3, perm="asset.read"):
                 continue
             raise ImmichError(f"cannot reach Immich: {e.reason}")
     raise ImmichError("unreachable")
+
+
+def normalise_url(url):
+    """Comparable server identity: no userinfo, default port or trailing slash."""
+    u = urllib.parse.urlsplit(url.strip())
+    scheme, host = u.scheme.lower(), u.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    if u.port and u.port != {"http": 80, "https": 443}.get(scheme):
+        host = f"{host}:{u.port}"
+    return f"{scheme}://{host}{u.path.rstrip('/')}"
+
+
+def whoami(url, key):
+    """(id, name) of the key's user."""
+    res = _request("GET", f"{url}/api/users/me", key, perm="user.read")
+    if not isinstance(res, dict) or not res.get("id") or not isinstance(res["id"], str):
+        raise ImmichError("Immich did not say which user this key belongs to")
+    return res["id"], res.get("name") or ""
 
 
 PAGE_SIZE = 1000
@@ -93,27 +116,40 @@ def index_is_stale(indexed_at, max_age_h, now=None):
 
 
 def refresh_index(db, log=print):
-    """Full re-page into the cache; rows no longer returned are dropped."""
+    """Full re-page of the key user's own assets; every other row is dropped."""
     url, key = _config()
-    seen = set()
+    # Committed up front, so an interrupted refresh leaves an index that is never treated as fresh.
+    db.execute("DELETE FROM meta WHERE k='immich_indexed_at'")
+    db.commit()
+    user_id, user_name = whoami(url, key)
+    seen, kept = set(), set()
     n = 0
     last = 0
-    for items in iter_pages(url, key):
-        if items and all(a["id"] in seen for a in items):
-            raise ImmichError("Immich returned an already-seen page; paging is not advancing")
-        for a in items:
-            store.add_asset(db, a)
-            seen.add(a["id"])
-        n += len(items)
-        last = len(items)
-        log(f"  indexed {n} Immich assets")
-    if last == PAGE_SIZE:
-        log(f"  WARNING: last page was full ({PAGE_SIZE}) with no continuation; "
-            "the index may be truncated if Immich changed its paging fields")
-    stale = [r[0] for r in db.execute("SELECT id FROM immich") if r[0] not in seen]
-    for i in range(0, len(stale), 500):
-        chunk = stale[i:i + 500]
-        db.execute(f"DELETE FROM immich WHERE id IN ({','.join('?' * len(chunk))})", chunk)
-    store.set_meta(db, "immich_indexed_at", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-    db.commit()
-    return n
+    with db:
+        for page, items in enumerate(iter_pages(url, key)):
+            if items and all(a["id"] in seen for a in items):
+                raise ImmichError("Immich returned an already-seen page; paging is not advancing")
+            if page == 0 and items and not any(a.get("ownerId") for a in items):
+                raise ImmichError("Immich returned assets without ownerId; cannot tell whose they are")
+            for a in items:
+                seen.add(a["id"])
+                if a.get("ownerId") == user_id:
+                    store.add_asset(db, a)
+                    kept.add(a["id"])
+            n += len(items)
+            last = len(items)
+            log(f"  read {n} Immich assets")
+        if len(seen) > len(kept):
+            log(f"  skipped {len(seen - kept)} assets not owned by {user_name or user_id} (partner sharing or no owner)")
+        if last == PAGE_SIZE:
+            log(f"  WARNING: last page was full ({PAGE_SIZE}) with no continuation; "
+                "the index may be truncated if Immich changed its paging fields")
+        stale = [r[0] for r in db.execute("SELECT id FROM immich") if r[0] not in kept]
+        for i in range(0, len(stale), 500):
+            chunk = stale[i:i + 500]
+            db.execute(f"DELETE FROM immich WHERE id IN ({','.join('?' * len(chunk))})", chunk)
+        store.set_meta(db, "immich_server", normalise_url(url))
+        store.set_meta(db, "immich_user_id", user_id)
+        store.set_meta(db, "immich_user_name", user_name)
+        store.set_meta(db, "immich_indexed_at", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    return len(kept)

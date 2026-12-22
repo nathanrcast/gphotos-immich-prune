@@ -41,15 +41,28 @@ def _load_inventories(paths):
 def cmd_index(args):
     db = _open(args.db)
     n = immich.refresh_index(db)
-    print(f"Immich index: {n} assets in {args.db}")
+    print(f"Immich index: {n} assets of {_owner_label(db)} in {args.db}")
+
+
+def _owner_label(db):
+    o = store.index_owner(db)
+    return f"{o['userName'] or '(unnamed)'} (user {o['userId']}) on {store.get_meta(db, 'immich_server')}"
 
 
 def _ensure_index(db, args):
     indexed_at = store.get_meta(db, "immich_indexed_at")
+    built_for = (store.get_meta(db, "immich_server"), store.get_meta(db, "immich_user_id"))
+    url, key = immich.env_config()
+    # A refused or failed user lookup ends the run; it never falls back to the cache.
+    current = (immich.normalise_url(url), immich.whoami(url, key)[0]) if url and key else None
     if args.refresh_index:
         why = "forced by --refresh-index"
     elif store.immich_count(db) == 0:
         why = "index was empty"
+    elif not all(built_for):
+        why = "index has no recorded owner"
+    elif current and current != built_for:
+        why = f"index belongs to {_owner_label(db)}, not to this key's user and server"
     elif immich.index_is_stale(indexed_at, args.max_index_age):
         age = immich.index_age_hours(indexed_at)
         why = "index timestamp missing" if age is None else f"index is {age:.1f} h old (limit {args.max_index_age:g} h)"
@@ -58,9 +71,10 @@ def _ensure_index(db, args):
     if why:
         immich.refresh_index(db)
         indexed_at = store.get_meta(db, "immich_indexed_at")
-        print(f"Immich index refreshed ({why}); indexed at {indexed_at}")
+        print(f"Immich index refreshed ({why}); indexed at {indexed_at}, {_owner_label(db)}")
     else:
-        print(f"Immich index reused: indexed at {indexed_at}, {immich.index_age_hours(indexed_at):.1f} h old")
+        print(f"Immich index reused: indexed at {indexed_at}, {immich.index_age_hours(indexed_at):.1f} h old, "
+              f"{_owner_label(db)}")
     return indexed_at
 
 
@@ -97,7 +111,7 @@ def cmd_match(args):
     os.makedirs(args.out, exist_ok=True)
     header = f"Immich assets: {store.immich_count(db)} (indexed {indexed_at})  Google items: {len(records)}  (dry run: nothing was changed)\n"
     print(report.write_outputs(decisions, args.out, header))
-    path = report.write_plan(decisions, records, account, scope, args.out)
+    path = report.write_plan(decisions, records, account, scope, args.out, store.index_owner(db))
     print(f"plan: {path}  (load it in the userscript to trash; review report.csv and sample.csv first)")
 
 
@@ -110,7 +124,7 @@ def cmd_missing(args):
         records = [r for r in records if r.get("isOwned") is True]
     missing = [r for r in records if not match.in_immich(db, r)]
     os.makedirs(args.out, exist_ok=True)
-    path, text = report.write_missing(missing, account, scope, args.out)
+    path, text = report.write_missing(missing, account, scope, args.out, store.index_owner(db))
     print(f"Google items in scope: {len(records)}  missing from Immich: {len(missing)}")
     print(text)
     print(f"plan: {path}  (download plan only: the userscript's \"Download from plan\" reads it; it cannot trash)")
@@ -129,7 +143,7 @@ def cmd_albums(args):
     plans = albums.build(db, found, api.owned_albums(), args.only, args.exclude)
     print(albums.write_report(plans, args.out))
     missing = albums.missing_records(plans)
-    path, _ = report.write_missing(missing, account, {"albums": True}, args.out)
+    path, _ = report.write_missing(missing, account, {"albums": True}, args.out, store.index_owner(db))
     print(f"details: {os.path.join(args.out, 'albums.csv')}, album-items.csv")
     if missing:
         print(f"{len(missing)} album item(s) are not in Immich: download them with {path}, import, then re-run")
