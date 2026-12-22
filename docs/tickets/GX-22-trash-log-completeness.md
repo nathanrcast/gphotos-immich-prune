@@ -1,6 +1,6 @@
 # GX-22: Userscript — the trash log never loses an entry
 
-**Status:** IN REVIEW · **Wave:** 0 · **Depends on:** GX-02 · **Size:** S · **Risk:** H
+**Status:** DONE (live checks pending maintainer) · **Wave:** 0 · **Depends on:** GX-02 · **Size:** S · **Risk:** H
 
 ## Goal
 Every item the script may have moved to Trash appears in the trash log, whatever goes wrong. The log is the only record of what to restore.
@@ -32,10 +32,10 @@ Found in the GX-02 review, reproduced with fakes or in a headless browser:
 - reset aborts if the log grew
 
 ## Acceptance
-- [ ] For a reply lost at each attempt, then Stop: every item sent is in the log.
-- [ ] Two tabs with the same plan: no `trashed` entry is lost.
-- [ ] A failed log write leaves a downloaded file with the missing entries.
-- [ ] v0.4 and v0.5 logs load unchanged.
+- [x] For a reply lost at each attempt, then Stop: every item sent is in the log.
+- [x] Two tabs with the same plan: no `trashed` entry is lost.
+- [x] A failed log write leaves a downloaded file with the missing entries.
+- [x] v0.4 and v0.5 logs load unchanged.
 
 ## Do not
 Change what gets trashed, batch size, pacing, or the RPC payload.

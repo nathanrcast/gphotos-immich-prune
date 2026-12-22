@@ -863,13 +863,15 @@ test('a clear rejection of a batch is retried item by item without a re-check, a
   assert.deepStrictEqual(logOf(app), [['k1', 'trashed'], ['k2', 'failed']]);
 });
 
-test('an unclear code for a single item leaves it unknown', async () => {
-  const app = await readyToTrash(['k1']);
-  app.tab.reject = (rpcid) => rpcid === 'XwAOJf' && 13;
-  await app.press('Start trash');
-  assert.deepStrictEqual(logOf(app), [['k1', 'unknown']]);
-  assert.match(entry(app, 'k1').reason, /no clear answer: XwAOJf rejected \(13\)/);
-});
+for (const code of [4, 13, 14]) {
+  test(`an unclear code ${code} for a single item leaves it unknown`, async () => {
+    const app = await readyToTrash(['k1']);
+    app.tab.reject = (rpcid) => rpcid === 'XwAOJf' && code;
+    await app.press('Start trash');
+    assert.deepStrictEqual(logOf(app), [['k1', 'unknown']]);
+    assert.ok(entry(app, 'k1').reason.includes(`no clear answer: XwAOJf rejected (${code})`));
+  });
+}
 
 test('an unclear code for a batch re-checks each item before its single send', async () => {
   const app = await readyToTrash(['k1', 'k2']);
