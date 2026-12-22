@@ -6,7 +6,7 @@ Free up Google Photos storage after moving your library to [Immich](https://immi
 
 It also works the other way: it can list everything Google has that Immich doesn't, and have Google build zips of those items so you can backfill Immich before you prune. And it can copy your non-shared Google albums to Immich.
 
-> **Status: alpha (userscript v0.4).** The matcher is tested, and the export, match and trash flow has run against a real library of about 40,000 items. The browser side talks to undocumented Google Photos endpoints, and the zip download is newer and less proven. Album copying is new and has not yet run on a real account. Run **Probe** first, pilot with 10 items (or 1 zip), and keep your Immich backups healthy. Reports from Probe runs are welcome as issues (strip your filenames first).
+> **Status: alpha (userscript v0.5).** The matcher is tested, and the export, match and trash flow has run against a real library of about 40,000 items. The browser side talks to undocumented Google Photos endpoints, and the zip download is newer and less proven. Album copying is new and has not yet run on a real account. Run **Probe** first, pilot with 10 items (or 1 zip), and keep your Immich backups healthy. Reports from Probe runs are welcome as issues (strip your filenames first).
 
 ## Contents
 
@@ -99,7 +99,7 @@ Delete the key in Immich when you're finished.
 
 ### 0. Probe (once, read-only)
 
-Press **Probe**. It fetches a handful of items and one shared album, prints the raw and parsed responses to the browser console, and downloads `probe.json`. Use it to confirm that:
+Press **Probe**. It fetches a handful of items and one shared album, prints the raw and parsed responses to the browser console, and downloads `probe-alice.json` (the name carries the part of your Google address before the `@`, here `alice@example.com`). Use it to confirm that:
 
 - items parse with sensible dates, sizes and dimensions;
 - shared albums are detected, and `sharedKeyCheck` finds sampled shared-album items in the library under the keys Export relies on (also compare its `sharedAlbumCount` with the shared albums listed at photos.google.com/sharing);
@@ -109,18 +109,18 @@ Press **Probe**. It fetches a handful of items and one shared album, prints the 
 
 Shared-album items carry different internal keys from the same items in your library; Export and the live re-check match them by `dedupKey`. If `sharedKeyCheck` logs a WARNING, don't trash anything.
 
-`probe.json` contains your filenames; review it before sharing.
+`probe-alice.json` contains your filenames; review it before sharing.
 
 ### 1. Export (read-only)
 
 Fill the scope — a **year** (e.g. `2015`) or a **from/to** date range — and press **Export**. Leaving the scope blank exports everything.
 
-Export lists the library, builds the shared-album/shared-link index, collects filename, size, quality and "counts against storage" for each item, and downloads `google-inventory-<year>.json`. Progress is saved in IndexedDB: if you **Stop**, reload, or the laptop sleeps, press Export again with the same scope and it resumes. **Reset saved progress** clears it.
+Export lists the library, builds the shared-album/shared-link index, collects filename, size, quality and "counts against storage" for each item, and downloads `google-inventory-alice-<year>.json`. Progress is saved in IndexedDB: if you **Stop**, reload, or the laptop sleeps, press Export again with the same scope and it resumes. **Reset saved progress** clears it for the account the tab is signed in to. If that account's trash log has entries, it is downloaded first and you are asked to confirm you have the file; Cancel keeps everything.
 
 ### 2. Match (the dry run)
 
 ```bash
-python3 -m gphotos_immich_prune match google-inventory-2015.json --year 2015 --out out/2015
+python3 -m gphotos_immich_prune match google-inventory-alice-2015.json --year 2015 --out out/2015
 ```
 
 If your goal is freeing Google storage, add `--only-quota`: uploads from before June 2021 usually don't count toward your quota, so trashing them frees nothing (see [Large libraries](#large-libraries-year-by-year)). Add `--exact-checksum` once Probe has shown that `dedupKey` matches Immich's SHA-1.
@@ -150,19 +150,25 @@ total  1842   1512        12        103            61        154      7.84     0
 4. Check those items in Google Photos → Trash and confirm your shared albums are intact.
 5. Clear the pilot field and run the rest of the plan.
 
-Each batch (at most 25) is re-checked live first; anything now in a shared album, not owned, renamed or with a changed key is skipped. A `trash-log.json` with every trashed key is downloaded (also via **Download log**). Saved progress is tied to one Google account: to use a second account in the same browser, press **Reset saved progress** first. Plans older than 7 days, or made for a different Google account, are refused — re-export and re-match instead.
+Each batch (at most 25) is re-checked live first; anything now in a shared album, not owned, renamed or with a changed key is skipped. A `trash-log-alice.json` with every trashed key is downloaded (also via **Download log**). Plans older than 7 days, or made for a different Google account, are refused — re-export and re-match instead.
+
+### Several Google accounts in one browser
+
+Each Google account has its own saved progress and trash log, so `/u/0` and `/u/1` can be worked on without resetting anything. The overlay header shows which account the tab is on. A running job stops, without sending anything more, if that account changes. Progress saved by v0.4 stays with the account that made it.
+
+Downloaded file names carry the part before the `@`, so keep each account's files apart when passing them to the CLI (`google-inventory-alice-*.json`). Two addresses with the same part before the `@` get the same file names.
 
 ## Download what only Google has
 
 To backfill items Immich lacks, build a download plan and let Google build zips:
 
 ```bash
-python3 -m gphotos_immich_prune missing google-inventory-*.json --out out/missing
+python3 -m gphotos_immich_prune missing google-inventory-alice-*.json --out out/missing
 ```
 
 This writes `download-plan.json` (items under a `downloads` key, `"kind": "download"`; the trash loader refuses it) and `missing.csv`, and prints a per-year table. It is deliberately inclusive: an item counts as already in Immich only if its checksum or a same-name asset within a day matches, and by default only items you own are listed. Downloading extra is harmless; your importer should skip what Immich already has.
 
-In the overlay, run **Probe** first and check `downloadZip` in `probe.json` (token ok, file name, URL present). Then pick the plan under **Download plan**, set the zip size (GB), enter a small *first N zips only (pilot)*, and press **Start download**. Zips are built by Google, polled until ready, and land in the browser's download folder one at a time (30 s apart); allow multiple downloads for photos.google.com. Progress resumes after Stop or reload, and `download-log.json` records each zip. Import the zips with your own importer. Download only creates a zip; nothing in Google changes.
+In the overlay, run **Probe** first and check `downloadZip` in `probe-alice.json` (token ok, file name, URL present). Then pick the plan under **Download plan**, set the zip size (GB), enter a small *first N zips only (pilot)*, and press **Start download**. Zips are built by Google, polled until ready, and land in the browser's download folder one at a time (30 s apart); allow multiple downloads for photos.google.com. Progress resumes after Stop or reload, and `download-log-alice.json` records each zip. Import the zips with your own importer. Download only creates a zip; nothing in Google changes.
 
 ## Copy albums to Immich
 
@@ -170,19 +176,19 @@ Recreates your **non-shared** Google albums in Immich, whether or not the photos
 
 **Do this before trashing.** Trashing a photo also takes it out of its Google albums, so an export made afterwards no longer lists it. Photos you restore from Google Trash should return to their albums.
 
-1. In the overlay, press **Export albums** (read-only; the scope fields don't apply). It downloads `google-albums.json`, and resumes after Stop or a reload.
+1. In the overlay, press **Export albums** (read-only; the scope fields don't apply). It downloads `google-albums-alice.json`, and resumes after Stop or a reload.
 2. Give the Immich key `asset.read`, `user.read`, `album.read`, `album.create` and `albumAsset.create`. A dry run needs only the first three.
 3. Dry run, then read the table, `albums.csv` and `album-items.csv`:
 
    ```bash
-   python3 -m gphotos_immich_prune albums google-albums.json --out out/albums
+   python3 -m gphotos_immich_prune albums google-albums-alice.json --out out/albums
    ```
 
 4. Try one album, then do the rest:
 
    ```bash
-   python3 -m gphotos_immich_prune albums google-albums.json --out out/albums --only "Summer 2025" --apply
-   python3 -m gphotos_immich_prune albums google-albums.json --out out/albums --apply
+   python3 -m gphotos_immich_prune albums google-albums-alice.json --out out/albums --only "Summer 2025" --apply
+   python3 -m gphotos_immich_prune albums google-albums-alice.json --out out/albums --apply
    ```
 
 **Photos not in Immich yet:** the same command writes `download-plan.json` with every album item Immich lacks. Fetch those with **Download from plan**, import them, then run the `--apply` command again with `--refresh-index`. An album is created once at least one of its photos is in Immich, and later runs add the rest.
@@ -193,7 +199,7 @@ How it behaves:
 - **Existing albums:** an Immich album with the same title is filled rather than duplicated, unless it is shared, even if only since an earlier copy (that would expose private photos), or several albums have that title. Those are skipped, with the reason in the table.
 - **Matching** is by checksum, then filename and time within 2 seconds, then filename, dimensions and a date within a day if exactly one Immich photo fits. Anything less certain is listed as `ambiguous` and not added.
 - **Not copied:** album descriptions, covers, text and custom order. Untitled albums are skipped.
-- If the export log says items have no filename, add `--inventory google-inventory-*.json`.
+- If the export log says items have no filename, add `--inventory google-inventory-alice-*.json`.
 
 ## Large libraries, year by year
 
@@ -249,21 +255,21 @@ Keep reasons in the report:
 
 | File | Written by | Contents |
 |---|---|---|
-| `probe.json` | userscript | Raw + parsed samples for diagnosis. |
-| `google-inventory-<scope>.json` | userscript | One record per item: keys, timestamp, tz offset, dimensions, duration, filename, size, quality, ownership, shared flag. |
+| `probe-<name>.json` | userscript | Raw + parsed samples for diagnosis. |
+| `google-inventory-<name>-<year>.json` | userscript | One record per item: keys, timestamp, tz offset, dimensions, duration, filename, size, quality, ownership, shared flag. |
 | `.cache/prune.db` | CLI | SQLite cache of Immich assets and the last match. |
 | `summary.txt` | CLI | Per-year table of decisions and GB freed. |
 | `report.csv` | CLI | `year, decision, reason, tier, file_name, media_key, dedup_key, size, takes_up_space, immich_id, note` for every item. |
 | `sample.csv` | CLI | Same columns, 25 random trash rows per year. |
 | `plan.json` | CLI | Items to trash (`"kind": "trash"`), account id, Immich user id and name, scope, inventory hash, creation time. |
-| `trash-log.json` | userscript | Every item moved to Trash, with timestamps and skip reasons. |
+| `trash-log-<name>.json` | userscript | Every item moved to Trash, with timestamps and skip reasons. |
 | `download-plan.json` | CLI `missing` | Items Immich lacks, under `downloads` (`"kind": "download"`), and the Immich user id and name. |
 | `missing.csv` | CLI `missing` | Missing items and bytes per month. |
-| `google-albums.json` | userscript | Non-shared albums and their items. |
+| `google-albums-<name>.json` | userscript | Non-shared albums and their items. |
 | `albums.csv` / `album-items.csv` | CLI `albums` | Planned action per album / match status per item. |
-| `download-log.json` | userscript | Each zip: chunk, items, Google's file name, size, status. |
+| `download-log-<name>.json` | userscript | Each zip: chunk, items, Google's file name, size, status. |
 
-All of these contain your filenames and are git-ignored.
+`<name>` is the part of the Google address before the `@`. All of these contain your filenames and are git-ignored.
 
 ## CLI reference
 
@@ -309,7 +315,7 @@ report [--year YYYY] [--out DIR]   re-render outputs from the last match
 
 ## Undoing a trash run
 
-Everything trashed sits in **Google Photos → Trash** for 60 days; select and **Restore**. `trash-log.json` lists exactly what was moved and when, so you can find it. Storage is only released once Trash is emptied or the items expire.
+Everything trashed sits in **Google Photos → Trash** for 60 days; select and **Restore**. `trash-log-<name>.json` lists exactly what was moved and when, so you can find it. Storage is only released once Trash is emptied or the items expire.
 
 ## Privacy
 
@@ -321,9 +327,9 @@ Everything runs locally. The userscript talks only to photos.google.com in your 
 - **Export stops with an auth message** — your session token expired; reload the tab and press Export again (it resumes).
 - **Only the first year file downloaded** — allow multiple downloads for photos.google.com.
 - **`Immich rejected the API key (HTTP 403); it needs …`** — the Immich key needs `asset.read` and `user.read`; `albums` also needs `album.read`, `album.create` and `albumAsset.create`.
-- **Everything is `unmatched`** — compare a known photo in `probe.json` and Immich: filename, dimensions and time should agree. A wrong timezone shows as a whole-hour offset; please open an issue with the (redacted) Probe output.
+- **Everything is `unmatched`** — compare a known photo in the Probe file and Immich: filename, dimensions and time should agree. A wrong timezone shows as a whole-hour offset; please open an issue with the (redacted) Probe output.
 - **Lots of `near_miss`** — usually Immich copies that came from Google downloads with EXIF stripped; see `--date-tolerance`.
-- **`saved progress belongs to another Google account`** — you switched accounts in the same browser. Download `trash-log.json` if you need it, press **Reset saved progress**, then export again.
+- **`the Google account in this tab changed`** — the job stopped before sending anything under the other account. Reload the tab on the account you want and press the button again; progress is saved per account.
 - **A zip is "not ready after 15 min"** — Google is still building it or refused it. It is left not-done; press **Start download** again later to retry it.
 - **Zip downloads don't start** — allow multiple downloads for photos.google.com, and check the browser isn't blocking downloads from hidden frames.
 - **Firefox + Violentmonkey: Probe shows no session tokens** — the script reads page data through `unsafeWindow`; make sure its `@grant unsafeWindow` header is intact.
@@ -345,6 +351,7 @@ Issues and PRs are welcome. Run the checks before sending a change:
 ```bash
 python3 -m unittest discover -s tests
 node --check userscript/gphotos-immich-prune.user.js
+node --test "tests/js/**/*.test.js"
 ```
 
 ## Credit

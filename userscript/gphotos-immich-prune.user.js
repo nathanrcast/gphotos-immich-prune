@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         gphotos-immich-prune
 // @namespace    https://github.com/nathanrcast/gphotos-immich-prune
-// @version      0.4.0
+// @version      0.5.0
 // @description  Export a Google Photos inventory, then move Immich-verified items to Google Trash. Trash from plan is the only action that changes Google; Download from plan only asks Google to build zips.
 // @license      MIT
 // @homepageURL  https://github.com/nathanrcast/gphotos-immich-prune
@@ -35,6 +35,7 @@
   const DL_GAP_MS = 30000;
   const DL_MAX_ITEMS = 500;
   const DL_UNKNOWN_SIZE = 5 * 1024 * 1024;
+  const DB_NAME = 'gphotos-immich-prune';
   const TRASH_ACTION = 1; // XwAOJf action 1 = move to Trash. Nothing else is ever sent.
 
   // ---------- utils ----------
@@ -47,9 +48,11 @@
     constructor(rpcid, code) { super(`${rpcid} rejected (${code})`); this.rpcid = rpcid; this.code = code; }
   }
   class Stopped extends Error {}
+  class AccountChanged extends AuthError {}
 
   let stopRequested = false;
   let busy = false;
+  let pinned; // Google account of the running job; undefined between jobs
   const checkStop = () => { if (stopRequested) throw new Stopped('stopped'); };
 
   // ---------- session tokens ----------
@@ -61,6 +64,14 @@
       rapt: typeof w.Dbw5Ud === 'string' ? w.Dbw5Ud : null,
       account: w.oPEP7c || null,
     };
+  }
+
+  function onPinnedAccount(t) {
+    if (pinned === undefined || t.account !== pinned) {
+      showAccount();
+      throw new AccountChanged('the Google account in this tab changed; nothing more was sent');
+    }
+    return t;
   }
 
   // ---------- batchexecute ----------
@@ -80,11 +91,12 @@
 
   // Serial: every call waits for jitter first; callers never run in parallel.
   async function rpc(rpcid, payload) {
-    let tokens = readTokens();
+    let tokens = onPinnedAccount(readTokens());
     let authRetried = false;
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       checkStop();
       await jitter();
+      onPinnedAccount(readTokens());
       let res;
       try {
         res = await rpcOnce(rpcid, payload, tokens);
@@ -101,7 +113,7 @@
         if (!authRetried) {
           authRetried = true;
           log(`HTTP ${res.status} on ${rpcid}: re-reading session tokens`);
-          tokens = readTokens();
+          tokens = onPinnedAccount(readTokens());
           continue;
         }
         throw new AuthError(`HTTP ${res.status} after re-reading tokens`);
@@ -209,47 +221,112 @@
     trash: (dedupKeys) => rpc('XwAOJf', [null, TRASH_ACTION, dedupKeys, 3]),
   };
 
-  // ---------- IndexedDB ----------
-  let dbp = null;
-  function db() {
-    if (!dbp) {
-      dbp = new Promise((resolve, reject) => {
-        const rq = indexedDB.open('gphotos-immich-prune', 1);
-        rq.onupgradeneeded = () => {
-          const d = rq.result;
-          d.createObjectStore('records', { keyPath: 'mediaKey' });
-          d.createObjectStore('shared', { keyPath: 'k' });
-          d.createObjectStore('meta', { keyPath: 'k' });
-          d.createObjectStore('trashlog', { keyPath: 'mediaKey' });
-        };
-        rq.onsuccess = () => resolve(rq.result);
-        rq.onerror = () => reject(rq.error);
-      });
-    }
-    return dbp;
-  }
+  // ---------- IndexedDB: one database per Google account ----------
+  // v0.4 kept everything in DB_NAME. That database stays in use only for the account it
+  // recorded; records are never moved or copied, and its version and stores never change.
+  const stores = new Map(); // account -> Promise<store>
   const wrap = (rq) => new Promise((res, rej) => { rq.onsuccess = () => res(rq.result); rq.onerror = () => rej(rq.error); });
-  async function idbGet(store, key) { const d = await db(); return wrap(d.transaction(store).objectStore(store).get(key)); }
-  async function idbAll(store) { const d = await db(); return wrap(d.transaction(store).objectStore(store).getAll()); }
-  async function idbPutMany(store, vals) {
-    const d = await db();
-    return new Promise((res, rej) => {
-      const tx = d.transaction(store, 'readwrite');
-      const os = tx.objectStore(store);
-      vals.forEach((v) => os.put(v));
-      tx.oncomplete = () => res();
-      tx.onerror = () => rej(tx.error);
+
+  // Opens without a version, so an existing database is never upgraded; aborting the
+  // upgrade of a missing one means it is not created.
+  function openOldDb() {
+    return new Promise((resolve, reject) => {
+      const rq = indexedDB.open(DB_NAME);
+      let missing = false;
+      rq.onupgradeneeded = () => { missing = true; rq.transaction.abort(); };
+      rq.onsuccess = () => resolve(rq.result);
+      rq.onerror = (ev) => {
+        if (!missing) return reject(rq.error);
+        ev.preventDefault();
+        resolve(null);
+      };
     });
   }
-  async function idbClear(store) { const d = await db(); return wrap(d.transaction(store, 'readwrite').objectStore(store).clear()); }
-  const metaGet = async (k) => { const r = await idbGet('meta', k); return r ? r.v : undefined; };
-  const metaSet = (k, v) => idbPutMany('meta', [{ k, v }]);
+
+  function openNamedDb(name) {
+    const rq = indexedDB.open(name, 1);
+    rq.onupgradeneeded = () => {
+      const d = rq.result;
+      d.createObjectStore('records', { keyPath: 'mediaKey' });
+      d.createObjectStore('shared', { keyPath: 'k' });
+      d.createObjectStore('meta', { keyPath: 'k' });
+      d.createObjectStore('trashlog', { keyPath: 'mediaKey' });
+    };
+    return wrap(rq);
+  }
+
+  async function openAccountDb(account) {
+    const old = await openOldDb();
+    if (old) {
+      const read = (store) => old.transaction(store).objectStore(store);
+      const owner = await wrap(read('meta').get('account'));
+      if (owner && owner.v === account) return old;
+      if (!owner && ((await wrap(read('records').getAll())).length || (await wrap(read('trashlog').getAll())).length)) {
+        log('old saved progress has no Google account recorded; leaving it untouched and starting a separate one');
+      }
+      old.close();
+    }
+    const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(account))));
+    return openNamedDb(`${DB_NAME}:${hash.slice(0, 8).map((x) => x.toString(16).padStart(2, '0')).join('')}`);
+  }
+
+  function makeStore(d, account) {
+    const os = (store, mode) => d.transaction(store, mode).objectStore(store);
+    const s = {
+      account,
+      get: (store, key) => wrap(os(store).get(key)),
+      all: (store) => wrap(os(store).getAll()),
+      putMany: (store, vals) => new Promise((res, rej) => {
+        const tx = d.transaction(store, 'readwrite');
+        const o = tx.objectStore(store);
+        vals.forEach((v) => o.put(v));
+        tx.oncomplete = () => res();
+        tx.onerror = () => rej(tx.error);
+        tx.onabort = () => rej(tx.error || new Error('saving progress was aborted'));
+      }),
+      clear: (store) => wrap(os(store, 'readwrite').clear()),
+      metaGet: async (k) => { const r = await s.get('meta', k); return r ? r.v : undefined; },
+      metaSet: (k, v) => s.putMany('meta', [{ k, v }]),
+    };
+    return s;
+  }
+
+  // A store is bound to one account for its whole life; a job keeps the one it started with.
+  async function storeFor(account) {
+    showAccount();
+    if (!account) throw new Error('cannot read the Google account id; reload the tab');
+    if (!stores.has(account)) {
+      const p = openAccountDb(account).then((d) => makeStore(d, account));
+      p.catch(() => stores.delete(account));
+      stores.set(account, p);
+    }
+    return stores.get(account);
+  }
 
   async function ensureAccount(t) {
-    if (!t.account) throw new Error('cannot read the Google account id; reload the tab');
-    const saved = await metaGet('account');
-    if (saved === undefined) await metaSet('account', t.account);
-    else if (saved !== t.account) throw new Error('saved progress belongs to another Google account; press "Reset saved progress" (download the trash log first if you need it), then retry');
+    const s = await storeFor(t.account);
+    const saved = await s.metaGet('account');
+    if (saved === undefined) await s.metaSet('account', t.account);
+    else if (saved !== t.account) throw new Error('saved progress belongs to another Google account; nothing was changed');
+    return s;
+  }
+
+  async function doReset() {
+    const s = await ensureAccount({ account: pinned });
+    if (!confirm(`Delete the saved export/trash progress of ${s.account} in this browser?`)) return;
+    let saved = 0;
+    if ((await s.all('trashlog')).length) {
+      const file = await downloadTrashLog(s);
+      saved = file.count;
+      if (!confirm(`Trash log with ${saved} entries sent to your downloads as ${file.name}. Check that you have that file: the saved log is deleted next. Cancel keeps everything.`)) {
+        log('reset cancelled; nothing was deleted');
+        return;
+      }
+    }
+    if ((await s.all('trashlog')).length > saved) throw new Error('the trash log grew during the reset; nothing was deleted, press Reset again');
+    for (const name of ['records', 'shared', 'meta', 'trashlog']) await s.clear(name);
+    await s.metaSet('account', s.account);
+    log('saved progress of this account cleared');
   }
 
   // ---------- scope ----------
@@ -271,16 +348,16 @@
   const yearOf = (r) => new Date(localMs(r)).getUTCFullYear();
 
   // ---------- shared-album membership ----------
-  async function runShared() {
-    let st = await metaGet('shared');
+  async function runShared(s) {
+    let st = await s.metaGet('shared');
     if (!st || (st.done && nowMs() - st.finishedAt > SHARED_MAX_AGE_MS)) {
-      await idbClear('shared');
+      await s.clear('shared');
       st = { albums: [], albumsPageId: null, albumsDone: false, linksPageId: null, linksDone: false, links: [], idx: 0, cursor: null, linkIdx: 0, done: false, failed: false };
-      await metaSet('shared', st);
+      await s.metaSet('shared', st);
     }
     if (st.done) { log('shared-album index is fresh; reusing it'); return st; }
     log('indexing shared albums and shared links');
-    const save = () => metaSet('shared', st);
+    const save = () => s.metaSet('shared', st);
     while (!st.albumsDone) {
       const p = await api.albums(st.albumsPageId);
       st.albums.push(...p.items);
@@ -304,11 +381,11 @@
     st.targets = targets;
     while (st.idx < targets.length) {
       const t = targets[st.idx];
-      await idbPutMany('shared', [{ k: t.key }]);
+      await s.putMany('shared', [{ k: t.key }]);
       try {
         for (;;) {
           const p = await api.albumItems(t.key, st.cursor, t.authKey);
-          await idbPutMany('shared', p.items.flatMap((i) => [i.mediaKey, i.dedupKey].filter(Boolean).map((k) => ({ k }))));
+          await s.putMany('shared', p.items.flatMap((i) => [i.mediaKey, i.dedupKey].filter(Boolean).map((k) => ({ k }))));
           st.cursor = p.nextPageId || null;
           await save();
           if (!st.cursor) break;
@@ -330,26 +407,26 @@
   }
 
   // ---------- library listing (resumable) ----------
-  async function runListing(scope) {
+  async function runListing(s, scope) {
     const mk = `list:${scope.key}`;
-    let st = (await metaGet(mk)) || { pageId: null, ts: scope.hi + 2 * 86400000, done: false, n: 0 };
+    let st = (await s.metaGet(mk)) || { pageId: null, ts: scope.hi + 2 * 86400000, done: false, n: 0 };
     if (st.done) { log(`listing for ${scope.key} already done (${st.n} items)`); return; }
     const lowTs = scope.lo - 2 * 86400000;
     log(st.n ? `resuming listing at ${new Date(st.ts).toISOString().slice(0, 10)} (${st.n} items so far)` : 'listing library');
     for (;;) {
       const p = await api.library(st.pageId, st.ts, 500);
-      if (!p.items.length) { st.done = true; await metaSet(mk, st); break; }
+      if (!p.items.length) { st.done = true; await s.metaSet(mk, st); break; }
       const recs = p.items.filter((r) => r.mediaKey && r.timestamp != null && r.timestamp >= lowTs).map((r) => {
         r.infoDone = false; return r;
       });
-      const have = new Set((await Promise.all(recs.map((r) => idbGet('records', r.mediaKey)))).filter(Boolean).map((r) => r.mediaKey));
-      await idbPutMany('records', recs.filter((r) => !have.has(r.mediaKey)));
+      const have = new Set((await Promise.all(recs.map((r) => s.get('records', r.mediaKey)))).filter(Boolean).map((r) => r.mediaKey));
+      await s.putMany('records', recs.filter((r) => !have.has(r.mediaKey)));
       st.n += recs.length;
       st.pageId = p.nextPageId || null;
       st.ts = p.lastTs ? p.lastTs - 1 : st.ts;
       const oldest = p.items.reduce((m, r) => Math.min(m, r.timestamp ?? Infinity), Infinity);
       if (oldest < lowTs || (!p.nextPageId && !p.lastTs)) st.done = true;
-      await metaSet(mk, st);
+      await s.metaSet(mk, st);
       setStatus(`listing: ${st.n} items, now at ${new Date(st.ts).toISOString().slice(0, 10)}`);
       if (st.done) break;
     }
@@ -357,10 +434,10 @@
   }
 
   // ---------- filename / size / quality (batch, else per-item) ----------
-  async function runInfo(scope) {
-    const all = (await idbAll('records')).filter((r) => inScope(r, scope) && !r.infoDone);
+  async function runInfo(s, scope) {
+    const all = (await s.all('records')).filter((r) => inScope(r, scope) && !r.infoDone);
     if (!all.length) { log('file info already complete'); return; }
-    let mode = (await metaGet('infoMode')) || 'batch';
+    let mode = (await s.metaGet('infoMode')) || 'batch';
     log(`file info for ${all.length} items (mode ${mode})`);
     let done = 0;
     const retry = [];
@@ -368,12 +445,12 @@
       try {
         const x = await api.itemExt(r.mediaKey);
         Object.assign(r, pick(x), { infoDone: true });
-        await idbPutMany('records', [r]);
+        await s.putMany('records', [r]);
       } catch (e) {
         if (!(e instanceof RpcRejected)) throw e;
         log(`item info rejected for ${r.mediaKey.slice(0, 8)}...; left without a filename (will be kept)`);
         r.infoDone = true; r.infoFailed = true;
-        await idbPutMany('records', [r]);
+        await s.putMany('records', [r]);
       }
     };
     for (let i = 0; i < all.length;) {
@@ -385,19 +462,19 @@
         const got = chunk.filter((r) => by.get(r.mediaKey) && by.get(r.mediaKey).fileName);
         if (!got.length) {
           log('batch info EWgK9e returned no fileName; falling back to per-item fDcn4b (slow, run overnight)');
-          mode = 'item'; await metaSet('infoMode', mode);
+          mode = 'item'; await s.metaSet('infoMode', mode);
           continue;
         }
         retry.push(...chunk.filter((r) => !got.includes(r)));
         got.forEach((r) => Object.assign(r, pick(by.get(r.mediaKey)), { infoDone: true }));
-        await idbPutMany('records', got);
+        await s.putMany('records', got);
         i += chunk.length; done += got.length;
       } else {
         const r = all[i];
         await infoItem(r);
         i++; done++;
       }
-      await metaSet(`info:${scope.key}`, { cursor: i });
+      await s.metaSet(`info:${scope.key}`, { cursor: i });
       setStatus(`file info: ${i}/${all.length}`);
     }
     if (retry.length) {
@@ -418,12 +495,12 @@
   async function doExport() {
     const scope = readScope();
     const t = readTokens();
-    await ensureAccount(t);
-    await runListing(scope);
-    const shared = await runShared();
-    await runInfo(scope);
-    const sharedKeys = new Set((await idbAll('shared')).map((x) => x.k));
-    const recs = (await idbAll('records')).filter((r) => inScope(r, scope));
+    const s = await ensureAccount(t);
+    await runListing(s, scope);
+    const shared = await runShared(s);
+    await runInfo(s, scope);
+    const sharedKeys = new Set((await s.all('shared')).map((x) => x.k));
+    const recs = (await s.all('records')).filter((r) => inScope(r, scope));
     const years = new Map();
     for (const r of recs) {
       const out = {
@@ -438,7 +515,7 @@
       years.get(y).push(out);
     }
     for (const [y, records] of [...years].sort((a, b) => a[0] - b[0])) {
-      download(`google-inventory-${y}.json`, { version: VERSION, tool: 'gphotos-immich-prune', account: t.account,
+      download(`google-inventory-${fileTag(t.account)}-${y}.json`, { version: VERSION, tool: 'gphotos-immich-prune', account: t.account,
         exportedAt: new Date().toISOString(), scope: { year: scope.year, from: scope.from, to: scope.to },
         count: records.length, records });
     }
@@ -448,31 +525,31 @@
   // ---------- album export (read-only) ----------
   async function doExportAlbums() {
     const t = readTokens();
-    await ensureAccount(t);
-    let st = await metaGet('albumExport');
+    const s = await ensureAccount(t);
+    let st = await s.metaGet('albumExport');
     if (!st || nowMs() - st.startedAt > ALBUM_RESUME_MS) st = { startedAt: nowMs(), albums: null, idx: 0 };
     if (!st.albums) {
       const all = await listAll(api.albums);
       const links = new Set((await listAll(api.links)).map((l) => l.mediaKey));
       st.albums = all.filter((a) => !a.isShared && !links.has(a.mediaKey));
-      await metaSet('albumExport', st);
+      await s.metaSet('albumExport', st);
       log(`${all.length} albums, ${st.albums.length} not shared; shared albums are left out`);
     } else log(`resuming album export at ${st.idx + 1}/${st.albums.length}`);
-    const known = new Map((await idbAll('records')).filter((r) => r.dedupKey).map((r) => [r.dedupKey, r]));
+    const known = new Map((await s.all('records')).filter((r) => r.dedupKey).map((r) => [r.dedupKey, r]));
     for (; st.idx < st.albums.length; st.idx++) {
       const a = st.albums[st.idx];
       setStatus(`albums: ${st.idx + 1}/${st.albums.length}`);
-      await metaSet(`albumItems:${a.mediaKey}`, await readAlbum(a, known));
-      await metaSet('albumExport', { ...st, idx: st.idx + 1 });
+      await s.metaSet(`albumItems:${a.mediaKey}`, await readAlbum(a, known));
+      await s.metaSet('albumExport', { ...st, idx: st.idx + 1 });
     }
     const albums = [];
     for (const a of st.albums) {
-      const { items, complete } = await metaGet(`albumItems:${a.mediaKey}`);
+      const { items, complete } = await s.metaGet(`albumItems:${a.mediaKey}`);
       albums.push({ mediaKey: a.mediaKey, title: a.title || '', isShared: false, itemCount: a.itemCount ?? null, complete, items });
     }
-    download('google-albums.json', { version: VERSION, tool: 'gphotos-immich-prune', kind: 'albums', account: t.account,
+    download(`google-albums-${fileTag(t.account)}.json`, { version: VERSION, tool: 'gphotos-immich-prune', kind: 'albums', account: t.account,
       exportedAt: new Date().toISOString(), count: albums.length, albums });
-    await metaSet('albumExport', null);
+    await s.metaSet('albumExport', null);
     const n = albums.reduce((s, a) => s + a.items.length, 0);
     const unnamed = albums.reduce((s, a) => s + a.items.filter((i) => !i.fileName).length, 0);
     log(`album export finished: ${albums.length} albums, ${n} items${unnamed ? `; ${unnamed} without a filename, so pass --inventory to the CLI` : ''}`);
@@ -606,8 +683,8 @@
     });
     await step('F2A0H', async () => { const p = await api.links(null); return { raw: p.raw, parsed: p.items.slice(0, 5) }; });
     console.log('[gphotos-immich-prune] probe', out);
-    download('probe.json', out);
-    log('probe written to the console and probe.json (contains your filenames: do not share it unreviewed). Compare dedupKeyDecoding with a known Immich checksum.');
+    download(`probe-${fileTag(pinned)}.json`, out);
+    log('probe written to the console and the downloaded probe file (contains your filenames: do not share it unreviewed). Compare dedupKeyDecoding with a known Immich checksum.');
   }
 
   // ---------- trash from plan ----------
@@ -617,12 +694,12 @@
     ui.confirm.disabled = true;
     const p = JSON.parse(await file.text());
     const t = readTokens();
-    await ensureAccount(t);
+    const s = await ensureAccount(t);
     if (!p || p.version !== 1 || (p.kind !== undefined && p.kind !== 'trash') || !Array.isArray(p.items) || !p.account || !p.createdMs) throw new Error('not a valid plan.json');
     if (nowMs() - p.createdMs > PLAN_MAX_AGE_MS) throw new Error('plan is older than 7 days; run `match` again');
     if (p.account !== t.account) throw new Error('plan is for a different Google account; refusing');
     plan = p;
-    const done = new Set((await idbAll('trashlog')).map((x) => x.mediaKey));
+    const done = new Set((await s.all('trashlog')).map((x) => x.mediaKey));
     plan.pending = p.items.filter((i) => !done.has(i.mediaKey));
     ui.confirm.disabled = false;
     log(`plan loaded: ${p.items.length} items (${plan.pending.length} not yet processed). First 20 files:`);
@@ -650,12 +727,13 @@
 
   async function doTrash() {
     if (!plan) throw new Error('load a plan first');
+    const p = plan; // a file picked during the run must not swap it
     const n = trashTarget();
     if (String(ui.confirm.value).trim() !== String(n)) throw new Error(`type ${n} in the confirm box to proceed`);
     const t = readTokens();
-    await ensureAccount(t);
-    if (t.account !== plan.account) throw new Error('account changed since the plan was loaded');
-    const todo = plan.pending.slice(0, n);
+    const s = await ensureAccount(t);
+    if (t.account !== p.account) throw new Error('account changed since the plan was loaded');
+    const todo = p.pending.slice(0, n);
     log(`trashing ${todo.length} item(s) in batches of up to ${TRASH_BATCH}; items go to Google Trash only`);
     let ok = 0, skipped = 0, failed = 0;
     const processed = new Set();
@@ -665,35 +743,43 @@
         const batch = todo.slice(i, i + TRASH_BATCH);
         const go = [];
         const entries = [];
-        for (const it of batch) {
-          const why = await recheck(it);
-          if (why) { skipped++; entries.push(logEntry(it, 'skipped', why)); } else go.push(it);
-        }
-        if (go.length) {
-          try {
-            await api.trash(go.map((g) => g.dedupKey));
-            go.forEach((g) => { ok++; entries.push(logEntry(g, 'trashed')); });
-          } catch (e) {
-            if (!(e instanceof RpcRejected)) throw e;
-            for (const g of go) {
-              try { await api.trash([g.dedupKey]); ok++; entries.push(logEntry(g, 'trashed')); }
-              catch (e2) { if (!(e2 instanceof RpcRejected)) throw e2; failed++; entries.push(logEntry(g, 'failed', e2.message)); }
+        try {
+          for (const it of batch) {
+            const why = await recheck(it);
+            if (why) { skipped++; entries.push(logEntry(it, 'skipped', why)); } else go.push(it);
+          }
+          if (go.length) {
+            try {
+              await api.trash(go.map((g) => g.dedupKey));
+              go.forEach((g) => { ok++; entries.push(logEntry(g, 'trashed')); });
+            } catch (e) {
+              if (!(e instanceof RpcRejected)) throw e;
+              for (const g of go) {
+                try { await api.trash([g.dedupKey]); ok++; entries.push(logEntry(g, 'trashed')); }
+                catch (e2) { if (!(e2 instanceof RpcRejected)) throw e2; failed++; entries.push(logEntry(g, 'failed', e2.message)); }
+              }
             }
           }
+        } finally {
+          // also after Stop or an error: what was already trashed must be in the log
+          await s.putMany('trashlog', entries);
+          entries.forEach((e) => processed.add(e.mediaKey));
         }
-        await idbPutMany('trashlog', entries);
-        entries.forEach((e) => processed.add(e.mediaKey));
         setStatus(`trash: ${Math.min(i + TRASH_BATCH, todo.length)}/${todo.length} (trashed ${ok}, skipped ${skipped}, failed ${failed})`);
       }
     } finally {
-      plan.pending = plan.pending.filter((x) => !processed.has(x.mediaKey));
+      p.pending = p.pending.filter((x) => !processed.has(x.mediaKey));
     }
     log(`trash run finished: trashed ${ok}, skipped ${skipped}, failed ${failed}. Trash is recoverable for 60 days; nothing was emptied.`);
-    await downloadTrashLog();
+    await downloadTrashLog(s, p);
   }
   const logEntry = (it, status, reason) => ({ mediaKey: it.mediaKey, dedupKey: it.dedupKey, fileName: it.fileName, status, reason: reason || null, at: new Date().toISOString() });
-  async function downloadTrashLog() {
-    download('trash-log.json', { version: VERSION, account: plan ? plan.account : null, planHash: plan ? plan.inventoryHash : null, entries: await idbAll('trashlog') });
+  async function downloadTrashLog(s, p = plan) {
+    const name = `trash-log-${fileTag(s.account)}.json`;
+    const entries = await s.all('trashlog');
+    download(name, { version: VERSION, account: s.account,
+      planHash: p && p.account === s.account ? p.inventoryHash : null, entries });
+    return { name, count: entries.length };
   }
 
   // ---------- download from plan (creates Google zips; changes nothing in the library) ----------
@@ -737,14 +823,15 @@
   }
   async function doDownloadPlan() {
     if (!dlPlan) throw new Error('load a download plan first');
+    const p = dlPlan;
     const t = readTokens();
-    await ensureAccount(t);
-    if (t.account !== dlPlan.account) throw new Error('account changed since the plan was loaded');
-    const chunks = chunkPlan(dlPlan.downloads, dlZipBytes());
+    const s = await ensureAccount(t);
+    if (t.account !== p.account) throw new Error('account changed since the plan was loaded');
+    const chunks = chunkPlan(p.downloads, dlZipBytes());
     const pilot = parseInt(ui.dlFirstN.value, 10);
     const last = pilot > 0 ? Math.min(pilot, chunks.length) : chunks.length;
-    const mk = `dl:${dlPlan.createdMs}`;
-    const prog = (await metaGet(mk)) || { done: [] };
+    const mk = `dl:${p.createdMs}`;
+    const prog = (await s.metaGet(mk)) || { done: [] };
     const doneSet = new Set(prog.done);
     const entries = [];
     log(`downloading ${last} of ${chunks.length} zip(s); ${doneSet.size} already done. Download only creates a zip; nothing in Google changes.`);
@@ -771,16 +858,19 @@
         setTimeout(() => fr.remove(), 10 * 60 * 1000);
         e.status = 'triggered';
         doneSet.add(i);
-        await metaSet(mk, { done: [...doneSet] });
+        await s.metaSet(mk, { done: [...doneSet] });
         log(`zip ${i + 1}/${chunks.length}: ${keys.length} items, ${e.fileName || '?'} (${e.size != null ? (e.size / 1024 ** 3).toFixed(2) + ' GB' : 'size unknown'}); download triggered`);
       }
     } finally {
-      if (entries.length) download('download-log.json', { version: VERSION, planCreatedMs: dlPlan.createdMs, account: dlPlan.account, chunks: entries });
+      if (entries.length) download(`download-log-${fileTag(p.account)}.json`, { version: VERSION, planCreatedMs: p.createdMs, account: p.account, chunks: entries });
     }
     log('download run finished. Check the browser download folder; import the zips with your own importer.');
   }
 
   // ---------- download ----------
+  // Only the local part of the address goes into file names.
+  const fileTag = (account) => String(account || '').split('@')[0].toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '') || 'account';
   function download(name, obj) {
     const url = URL.createObjectURL(new Blob([JSON.stringify(obj, null, 1)], { type: 'application/json' }));
     const a = document.createElement('a');
@@ -797,17 +887,24 @@
     if (ui.log) { ui.log.value += line + '\n'; ui.log.scrollTop = ui.log.scrollHeight; if (ui.log.value.length > 60000) ui.log.value = ui.log.value.slice(-30000); }
   }
   function setStatus(s) { if (ui.status) ui.status.textContent = s; }
+  function showAccount() {
+    if (!ui.account) return;
+    let a = null;
+    try { a = readTokens().account; } catch (e) { /* page data not ready */ }
+    ui.account.textContent = a || 'account unknown';
+  }
 
   async function run(fn) {
     if (busy) { log('already running'); return; }
     busy = true; stopRequested = false;
     ui.root.querySelectorAll('button[data-run]').forEach((b) => (b.disabled = true));
-    try { await fn(); setStatus('idle'); }
+    try { pinned = readTokens().account; showAccount(); await fn(); setStatus('idle'); }
     catch (e) {
       if (e instanceof Stopped) { setStatus('stopped; progress is saved, press the button again to resume'); log('stopped'); }
       else if (e instanceof AuthError) { setStatus('PAUSED: reload this tab, then press the button again'); log(`session problem: ${e.message}. Reload the tab; progress is saved and resumes from the cursor.`); }
       else { setStatus('error'); log(`error: ${e.message}`); console.error(e); }
     } finally {
+      pinned = undefined;
       busy = false;
       ui.root.querySelectorAll('button[data-run]').forEach((b) => (b.disabled = false));
     }
@@ -829,6 +926,7 @@
       b.onclick = fn; return b;
     };
     const head = el('div', { style: 'display:flex;justify-content:space-between;font-weight:600' }, el('span', { textContent: 'gphotos-immich-prune' }));
+    ui.account = el('div', { style: 'color:#bbb;overflow-wrap:anywhere' });
     const body = el('div');
     const tog = el('button', { textContent: '_', style: 'cursor:pointer' });
     tog.onclick = () => { body.style.display = body.style.display === 'none' ? '' : 'none'; };
@@ -848,14 +946,17 @@
       el('div', {}, 'Scope (blank = all): ', ui.year, ui.from, ui.to),
       el('div', {}, btn('Probe', () => run(doProbe)), btn('Export', () => run(doExport)), btn('Export albums', () => run(doExportAlbums)),
         btn('Stop', () => { stopRequested = true; }, false),
-        btn('Reset saved progress', async () => { if (!busy && confirm('Delete all saved export/trash progress in this browser?')) { for (const s of ['records', 'shared', 'meta', 'trashlog']) await idbClear(s); log('saved progress cleared'); } }, false)),
+        btn('Reset saved progress', () => run(doReset))),
       el('div', { style: 'margin-top:6px' }, 'Trash plan: ', ui.file),
-      el('div', {}, ui.firstN, ui.confirm, btn('Start trash', () => run(doTrash)), btn('Download log', () => downloadTrashLog(), false)),
+      el('div', {}, ui.firstN, ui.confirm, btn('Start trash', () => run(doTrash)), btn('Download log', async () => {
+        try { await downloadTrashLog(await storeFor(readTokens().account)); } catch (e) { log(`error: ${e.message}`); }
+      }, false)),
       el('div', { style: 'margin-top:6px' }, 'Download plan: ', ui.dlFile),
       el('div', {}, 'zip GB ', ui.zipGB, ui.dlFirstN, btn('Start download', () => run(doDownloadPlan))),
       ui.status, ui.log);
-    ui.root.append(head, body);
+    ui.root.append(head, ui.account, body);
     document.body.append(ui.root);
+    showAccount();
     log('ready. Probe, Export and Export albums are read-only; Download only creates a zip; "Start trash" is the only action that changes Google (moves to Trash).');
   }
 
