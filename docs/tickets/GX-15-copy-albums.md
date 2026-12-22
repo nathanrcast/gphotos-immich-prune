@@ -12,13 +12,13 @@ Recreate one person's non-shared Google albums in their Immich account from the 
 1. Port the userscript's Export albums (list, read, incomplete flag, resume) into the person's database.
 2. Port `albums.py`: `match_item`, `build`, `apply` and the skip reasons. Share vectors between Python and JS, as in GX-06.
 3. Dry run first: table of create, add or skip, with counts of found, ambiguous and missing. Apply all, or only chosen albums.
-4. Save the album mapping before adding any asset. Never retry an album creation blindly: look for the album first.
+4. Re-read each existing album just before its first add and skip it if it is now shared; the CLI checks only once per run. Save the album mapping before adding any asset. Never retry an album creation blindly: look for the album first.
 5. Check the album permissions before starting.
 6. Items missing from Immich feed the backfill list (GX-18).
 
 ## Guards
 - shared Google album, or one with a link → left out
-- an existing **shared** Immich album with the same title → never filled
+- an existing **shared** Immich album, found by title or by the saved mapping → never filled
 - only assets owned by the person
 - `match_item` results never reach `match.js` or a trash plan
 
