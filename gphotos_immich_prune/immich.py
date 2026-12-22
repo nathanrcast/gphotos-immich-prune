@@ -153,12 +153,18 @@ def index_is_stale(indexed_at, max_age_h, now=None):
     return age is None or age > max_age_h
 
 
+def pinned_message(name, path):
+    return (f"this key belongs to another Immich user than the profile's index ({name}); fix the key, or use a new "
+            f"profile name. If the key is right, this cache was bound by a wrong one: delete {path} "
+            "(this also drops its album links and stored decisions)")
+
+
 def check_pinned(db, user_id):
     """A profile's index stays with the Immich user of its first refresh."""
     bound = store.get_meta(db, "immich_user_id")
     if bound and bound != user_id:
-        raise ImmichError(f"this key belongs to another Immich user than the profile's index "
-                          f"({store.get_meta(db, 'immich_user_name') or bound}); fix the key, or use a new profile name")
+        path = db.execute("PRAGMA database_list").fetchone()[2]
+        raise ImmichError(pinned_message(store.get_meta(db, "immich_user_name") or bound, path))
 
 
 def _invalidate(db):

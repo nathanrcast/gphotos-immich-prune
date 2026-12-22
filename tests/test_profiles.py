@@ -1,5 +1,6 @@
 import contextlib
 import csv
+import functools
 import http.server
 import io
 import json
@@ -658,7 +659,6 @@ class SameImmichUser(Case):
         self.assertEqual(self.cli("index", "--profile", "alice"), 0, self.stderr)
         self.assertNotIn("now bound", self.stdout)
         self.assert_refused(self.REFUSAL)
-        self.assertIn("delete the cache bound by the wrong key (.cache/alice/prune.db)", self.stderr)
 
     def test_match_announces_its_binding(self):
         self.assertEqual(self.match(), 0, self.stderr)
@@ -750,6 +750,158 @@ class SameImmichUser(Case):
         os.remove("out/alice/plan.json")
         self.ini(section("alice", accept_from="bob"), *three)
         self.assert_refused("profiles bob and carol are the same Immich user")
+
+
+class DeleteAdvice(Case):
+    """Only the profile whose own key differs from its cache is ever told to delete it."""
+
+    def assert_no_delete_advice(self, text):
+        for word in ("delete", "prune.db"):
+            self.assertNotIn(word, text)
+
+    def test_right_cache_wrong_key_of_another_profile(self):
+        self.assertEqual(self.cli("index", "--profile", "alice"), 0, self.stderr)
+        self.env["IMMICH_API_KEY_BOB"] = "alice-secret"
+        self.inventory([rec()], "bob@example.com", "bob.json")
+        self.assertEqual(self.match(who="bob", inv="bob.json"), 1)
+        self.assertIn("IMMICH_API_KEY_BOB or IMMICH_API_KEY_ALICE, then run `profiles check`", self.stderr)
+        self.assert_no_delete_advice(self.stderr)
+        self.assertEqual(self.cli("profiles", "check"), 1)
+        self.assert_no_delete_advice(self.stdout)
+
+    def test_wrong_cache_of_another_profile(self):
+        self.env["IMMICH_API_KEY_ALICE"] = "bob-secret"
+        self.assertEqual(self.cli("index", "--profile", "alice"), 0, self.stderr)
+        self.env = dict(ENV)
+        self.inventory([rec()], "bob@example.com", "bob.json")
+        self.assertEqual(self.match(who="bob", inv="bob.json"), 1)
+        self.assertIn("then run `profiles check`", self.stderr)
+        self.assert_no_delete_advice(self.stderr)
+        path = os.path.realpath(".cache/alice/prune.db")
+        for argv in (("index",), ("match", "inv.json")):
+            self.assert_refused(f"delete {path} (this also drops its album links and stored decisions)",
+                                *argv, "--profile", "alice")
+            self.assertIn("If the key is right, this cache was bound by a wrong one", self.stderr)
+        self.assertEqual(self.cli("profiles", "check"), 1)
+        alice, bob = self.stdout.split("\n[bob]\n")
+        self.assertIn("delete .cache/alice/prune.db", alice)
+        self.assert_no_delete_advice(bob)
+
+    def test_false_declaration_gives_no_delete_advice(self):
+        self.ini(section("alice", same_immich_as="bob"), section("bob"))
+        self.assert_refused("then run `profiles check`")
+        self.assert_no_delete_advice(self.stderr)
+
+
+class UnreadableCache(Case):
+    UNREADABLE = "the cache of profile bob can't be read"
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.cli("index", "--profile", "bob"), 0, self.stderr)
+        self.write("a.json", {"kind": "albums", "account": GOOGLE, "albums": []})
+
+    @contextlib.contextmanager
+    def broken(self, how):
+        path = ".cache/bob/prune.db"
+        if how == "corrupt":
+            with open(path, "rb") as fh:
+                good = fh.read()
+            with open(path, "wb") as fh:
+                fh.write(b"not a database, just bytes " * 100)
+            try:
+                yield
+            finally:
+                with open(path, "wb") as fh:
+                    fh.write(good)
+            return
+        with contextlib.closing(sqlite3.connect(path)) as other:
+            other.execute("BEGIN EXCLUSIVE")
+            quick = functools.partial(sqlite3.connect, timeout=0.01)
+            with mock.patch.object(store.sqlite3, "connect", quick):
+                yield
+
+    def test_unrelated_profile_is_noted_and_the_run_goes_on(self):
+        for how in ("locked", "corrupt"):
+            with self.broken(how):
+                for argv in (("match", "inv.json"), ("missing", "inv.json"), ("albums", "a.json"), ("index",)):
+                    self.assertEqual(self.cli(*argv, "--profile", "alice"), 0, self.stderr)
+                    self.assertEqual(self.stdout.count(f"note: alice couldn't be compared with bob: {self.UNREADABLE}"), 1,
+                                     self.stdout)
+
+    def test_accepted_or_linked_profile_is_an_error(self):
+        for ini in ((section("alice", accept_from="bob"), section("bob")),
+                    (section("alice", same_immich_as="bob"), section("bob")),
+                    (section("alice"), section("bob", same_immich_as="alice"))):
+            self.ini(*ini)
+            for how in ("locked", "corrupt"):
+                with self.broken(how):
+                    for argv in (("match", "inv.json"), ("missing", "inv.json"), ("albums", "a.json"), ("index",)):
+                        self.assert_refused(self.UNREADABLE, *argv, "--profile", "alice")
+                        self.assertFalse(os.path.exists(".cache/alice/prune.db") and self.bound())
+
+    def test_accepted_by_another_account_only_is_a_note(self):
+        self.ini(section("alice", accept_from="carol"), section("bob"), section("carol", accept_from="bob"))
+        with self.broken("corrupt"):
+            self.assertEqual(self.match(), 0, self.stderr)
+
+    def test_check_lists_everyone(self):
+        self.assertEqual(self.cli("index", "--profile", "alice"), 0, self.stderr)
+        for how in ("locked", "corrupt"):
+            for ini, alice in (((section("alice"), section("bob"), section("carol")), "status: ok"),
+                               ((section("alice", accept_from="bob"), section("bob"), section("carol")), "status: UNUSABLE"),
+                               ((section("alice", same_immich_as="bob"), section("bob"), section("carol")), "status: UNUSABLE")):
+                self.ini(*ini)
+                self.env["IMMICH_API_KEY_BOB"] = "alice-secret" if "same_immich_as" in ini[0] else "bob-secret"
+                with self.broken(how):
+                    self.assertEqual(self.cli("profiles", "check"), 1, self.stderr)
+                blocks = self.stdout.split("[")[1:]
+                self.assertEqual([b.split("]")[0] for b in blocks], ["alice", "bob", "carol"])
+                self.assertIn(alice, blocks[0])
+                self.assertEqual(blocks[0].count(self.UNREADABLE), 1, blocks[0])
+                self.assertIn("index: unreadable", blocks[1])
+                self.assertIn("status: UNUSABLE", blocks[1])
+                self.assertIn("status: ok", blocks[2])
+
+
+class OneLookupPerRun(Case):
+    def lookups(self, key):
+        return sum(url.endswith("/api/users/me") and k == key for url, k in self.api.calls)
+
+    def test_each_user_is_asked_once(self):
+        self.assertEqual(self.match(), 0, self.stderr)
+        self.api.calls = []
+        self.assertEqual(self.match(), 0, self.stderr)
+        self.assertEqual((self.lookups("alice-secret"), self.lookups("bob-secret")), (1, 1))
+        self.api.calls = []
+        self.assertEqual(self.cli("profiles", "check"), 0, self.stdout)
+        self.assertEqual((self.lookups("alice-secret"), self.lookups("bob-secret")), (1, 1))
+
+    def test_a_failure_is_not_retried(self):
+        self.api.down.add("bob-secret")
+        self.assertEqual(self.match(), 0, self.stderr)
+        self.assertEqual(self.lookups("bob-secret"), 1)
+        self.assertIn("bob's account was not checked", self.stdout)
+        self.api.calls = []
+        self.assertEqual(self.cli("profiles", "check"), 1)
+        self.assertEqual(self.lookups("bob-secret"), 1)
+
+    def test_a_timeout_is_remembered_too(self):
+        real = self.api.__call__
+
+        def slow(method, url, key, *a, **kw):
+            if key == "bob-secret":
+                self.api.calls.append((url, key))
+                raise TimeoutError("timed out")
+            return real(method, url, key, *a, **kw)
+
+        self.assertEqual(self.cli("match", "inv.json", "--profile", "alice", request=slow), 0, self.stderr)
+        self.assertEqual(self.lookups("bob-secret"), 1)
+        self.assertEqual(self.cli("profiles", "check", request=slow), 1, self.stderr)
+        alice, bob = self.stdout.split("\n[bob]\n")
+        self.assertIn("status: ok", alice)
+        self.assertIn("timed out", bob)
+        self.assertIn("status: UNUSABLE", bob)
 
 
 class GoogleBinding(Case):

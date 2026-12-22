@@ -5,6 +5,7 @@ Errors never repeat a value that could be a pasted API key.
 import configparser
 import os
 import re
+import sqlite3
 import urllib.parse
 from dataclasses import dataclass
 
@@ -148,22 +149,29 @@ def others(all_profiles, prof):
     return [(all_profiles[n], True) for n in prof.accept_from] + [(p, False) for p in rest]
 
 
+class CacheError(immich.ImmichError):
+    pass
+
+
 def cached(prof, key):
     """A meta value of the profile's cache, without creating one."""
     if not os.path.exists(prof.db_path):
         return None
-    db = store.connect(prof.db_path)
     try:
-        return store.get_meta(db, key)
-    finally:
-        db.close()
+        db = store.connect(prof.db_path)
+        try:
+            return store.get_meta(db, key)
+        finally:
+            db.close()
+    except (sqlite3.Error, OSError) as e:
+        raise CacheError(f"the cache of profile {prof.name} can't be read: {e}") from None
 
 
-def resolve_user(prof):
+def resolve_user(prof, ask):
     """(id, name) of the Immich user the profile's key has now, or None if it can't be told."""
     try:
         key = prof.key()
-        return immich.whoami(prof.immich_url, key) if key else None
+        return ask(prof.immich_url, key) if key else None
     except (immich.ImmichError, ValueError, OSError):
         return None
 
@@ -200,11 +208,14 @@ def declared_same(prof, everyone):
         names |= more
 
 
-def check_shared_user(prof, user, everyone, seen):
+def check_shared_user(prof, user, everyone, seen, needed, note):
     """Hold the profiles' Immich users against what `same_immich_as` declares: linked ones are one user, others not.
 
     `user` is (id, name) of `prof`; `seen` holds the users of keys read in this run, and the caches add what
     earlier runs bound. The server is left out on purpose: one server can be reached by two addresses.
+
+    A cache that can't be read is an error for a profile the run accepts (`needed`) or one linked to `prof`;
+    for any other it only gets a `note`.
     """
     if not user or not user[0]:
         return
@@ -213,29 +224,31 @@ def check_shared_user(prof, user, everyone, seen):
     def who(u):
         return f"{u[1] or '(unnamed)'} (user {u[0]})"
 
-    def bound_to(user_id, other):
-        return " or ".join(p.db_path for p in (prof, other) if cached(p, "immich_user_id") == user_id)
-
     for other in everyone.values():
         if other.name == prof.name:
             continue
-        for theirs in filter(None, (seen.get(other.name), cached_user(other))):
+        try:
+            bound = cached_user(other)
+        except CacheError as e:
+            if other.name in needed or other.name in same:
+                raise
+            note(f"{prof.name} couldn't be compared with {other.name}: {e}")
+            bound = None
+        for theirs in filter(None, (seen.get(other.name), bound)):
             keys = f"{prof.key_label} or {other.key_label}"
             if other.name in same and theirs[0] != user[0]:
                 raise immich.ImmichError(
                     f"same_immich_as says profiles {prof.name} and {other.name} are one Immich user, but "
                     f"{prof.name} is {who(user)} and {other.name} is {who(theirs)}. Remove the line, or fix a wrong "
-                    f"key ({keys}); a cache bound by a wrong key must be deleted")
+                    f"key ({keys}), then run `profiles check`")
             if other.name not in same and theirs[0] == user[0]:
-                paths = bound_to(user[0], other)
-                stale = f", and delete the cache bound by the wrong key ({paths})" if paths else ""
                 raise immich.ImmichError(
                     f"profiles {prof.name} and {other.name} are the same Immich user. If a key is wrong, fix "
-                    f"{keys}{stale}. If they are one person with two Google accounts, "
+                    f"{keys}, then run `profiles check`. If they are one person with two Google accounts, "
                     f"add `same_immich_as = {other.name}` to [{prof.name}]")
 
 
-def check(prof, everyone, seen):
+def check(prof, everyone, seen, ask):
     """(report lines, usable) for `profiles check`. Read-only."""
     lines, usable = [f"[{prof.name}]"], True
 
@@ -244,19 +257,26 @@ def check(prof, everyone, seen):
         usable = False
         lines.append(f"  {text}")
 
-    bound = cached(prof, "immich_user_id")
-    if os.path.exists(prof.db_path):
-        age = immich.index_age_hours(cached(prof, "immich_indexed_at"))
-        index = "index: no complete refresh yet" if age is None else f"index: {age:.1f} h old"
-    else:
-        index = "index: not built yet"
+    def note(text):
+        if f"  note: {text}" not in lines:
+            lines.append(f"  note: {text}")
+
+    own, index = None, "index: not built yet"
     try:
+        own = cached_user(prof)
+        if os.path.exists(prof.db_path):
+            age = immich.index_age_hours(cached(prof, "immich_indexed_at"))
+            index = "index: no complete refresh yet" if age is None else f"index: {age:.1f} h old"
         check_google(prof, cached(prof, "google_account"))
+    except CacheError as e:
+        index = "index: unreadable"
+        fail(f"error: {e}")
     except ValueError as e:
         fail(f"error: {e}")
-    for user in (seen.get(prof.name), cached_user(prof)):
+    bound = own[0] if own else None
+    for user in (seen.get(prof.name), own):
         try:
-            check_shared_user(prof, user, everyone, seen)
+            check_shared_user(prof, user, everyone, seen, set(prof.accept_from), note)
         except immich.ImmichError as e:
             fail(f"error: {e}")
             break
@@ -279,11 +299,11 @@ def check(prof, everyone, seen):
             if unneeded:
                 lines.append(f"  unneeded permissions: {', '.join(unneeded)}")
             if "user.read" not in missing:
-                user_id, user_name = immich.whoami(prof.immich_url, key)
+                user_id, user_name = ask(prof.immich_url, key)
                 lines.append(f"  Immich user: {user_name or '(unnamed)'}")
                 if bound and bound != user_id:
-                    fail("this key belongs to another Immich user than the profile's index")
-    except (immich.ImmichError, ValueError) as e:
+                    fail(immich.pinned_message(own[1] or bound, prof.db_path))
+    except (immich.ImmichError, ValueError, OSError) as e:
         fail(f"error: {e}")
     lines.append(f"  {index}")
     lines.append(f"  status: {'ok' if usable else 'UNUSABLE'}")

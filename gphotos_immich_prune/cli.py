@@ -89,10 +89,26 @@ def _connection(prof):
     return url, key
 
 
-def _family(prof, everyone, keys_of=()):
-    """(all profiles, {name: (Immich user id, name)}) for the keys this command reads anyway, plus the profile's own."""
-    seen = {p.name: profiles.resolve_user(p) for p in keys_of}
-    return everyone, seen
+class _Family:
+    """What one command knows about the profiles. Each URL and key is asked for its user only once."""
+
+    def __init__(self, prof, everyone, keys_of=()):
+        self.everyone, self.asked = everyone, {}
+        # An unreadable cache of an account this run accepts is an error (linked ones are, whatever is listed).
+        self.needed = set(prof.accept_from) if prof else set()
+        self.seen = {p.name: profiles.resolve_user(p, self.ask) for p in keys_of}
+
+    def ask(self, url, key):
+        """`immich.whoami`, remembering the answer or the failure."""
+        if (url, key) not in self.asked:
+            try:
+                self.asked[url, key] = immich.whoami(url, key), None
+            except (immich.ImmichError, ValueError, OSError) as e:
+                self.asked[url, key] = None, e
+        user, error = self.asked[url, key]
+        if error:
+            raise error
+        return user
 
 
 def _guard(db, prof, user, family):
@@ -100,7 +116,8 @@ def _guard(db, prof, user, family):
     profiles.check_google(prof, store.get_meta(db, "google_account"))
     if user[0]:
         immich.check_pinned(db, user[0])
-    profiles.check_shared_user(prof, user, *family)
+    profiles.check_shared_user(prof, user, family.everyone, family.seen, family.needed,
+                               lambda text: print(f"note: {text}"))
 
 
 def _announce(db, prof, was_bound):
@@ -116,7 +133,7 @@ def cmd_index(args):
         url, key = _connection(prof)
         if not key:
             raise immich.ImmichError(f"{prof.key_label} is not set")
-        _guard(db, prof, immich.whoami(url, key), _family(prof, everyone))
+        _guard(db, prof, immich.whoami(url, key), _Family(prof, everyone))
         was_bound = store.get_meta(db, "immich_user_id")
         n = immich.refresh_index(db, config=(url, key), pinned=True)
         _announce(db, prof, was_bound)
@@ -137,7 +154,8 @@ def _ensure_index(db, args, prof=None, family=None):
     url, key = _connection(prof)
     tag = f"[{prof.name}] " if prof else ""
     # A refused or failed user lookup ends the run; it never falls back to the cache.
-    user = immich.whoami(url, key) if url else None
+    # A profile's own URL and key: an answer already read with them in this run is the same one.
+    user = (family.ask if prof else immich.whoami)(url, key) if url else None
     current = (immich.normalise_url(url), user[0]) if url else None
     if prof:
         _guard(db, prof, user or (built_for[1], store.get_meta(db, "immich_user_name")), family)
@@ -177,7 +195,7 @@ def _ensure_index(db, args, prof=None, family=None):
 def _others(args, prof, family, accepted_only=False):
     """Open the other profiles' indexes, each with its own key: ([(match.Other, verified)], skipped names)."""
     found, skipped = [], []
-    for p, accepted in profiles.others(family[0], prof) if prof else ():
+    for p, accepted in profiles.others(family.everyone, prof) if prof else ():
         if accepted_only and not accepted:
             continue
         try:
@@ -236,7 +254,7 @@ def _scope_filter(records, args):
 def cmd_match(args):
     prof, everyone = _setup(args)
     db = _open(args.db)
-    family = _family(prof, everyone, everyone.values())
+    family = _Family(prof, everyone, everyone.values())
     verified = _ensure_index(db, args, prof, family)
     records, account = _load_inventories(args.inventory, prof)
     records, scope = _scope_filter(records, args)
@@ -275,7 +293,7 @@ def cmd_missing(args):
     prof, everyone = _setup(args)
     db = _open(args.db)
     read = [p for p in everyone.values() if p is prof or p.name in prof.accept_from] if prof else []
-    family = _family(prof, everyone, read)
+    family = _Family(prof, everyone, read)
     verified = _ensure_index(db, args, prof, family)
     records, account = _load_inventories(args.inventory, prof)
     records, scope = _scope_filter(records, args)
@@ -320,7 +338,7 @@ def cmd_albums(args):
         api = albums.Api(config)
     else:
         api = albums.Api()
-    verified = _ensure_index(db, args, prof, _family(prof, everyone))
+    verified = _ensure_index(db, args, prof, _Family(prof, everyone))
     if prof:
         profiles.bind_google(db, prof)
     existing = api.owned_albums()
@@ -369,10 +387,10 @@ def cmd_profiles(args):
         raise ValueError("--db has no effect on `profiles check`: each profile has its own cache")
     everyone = profiles.load(args.profiles or profiles.FILE)
     chosen = everyone.values() if args.profile is None else [profiles.get(everyone, args.profile)]
-    seen = {p.name: profiles.resolve_user(p) for p in everyone.values()}
+    family = _Family(None, everyone, everyone.values())
     ok = True
     for p in chosen:
-        lines, usable = profiles.check(p, everyone, seen)
+        lines, usable = profiles.check(p, everyone, family.seen, family.ask)
         print("\n".join(lines))
         ok = ok and usable
     return 0 if ok else 1
