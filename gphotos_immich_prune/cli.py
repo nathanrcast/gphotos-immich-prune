@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import sys
+from collections import Counter
 from datetime import datetime, timezone
 
 from . import albums, immich, match, profiles, report, store
@@ -88,14 +89,37 @@ def _connection(prof):
     return url, key
 
 
+def _family(prof, everyone, keys_of=()):
+    """(all profiles, {name: Immich user id}) for the keys this command reads anyway, plus the profile's own."""
+    seen = {p.name: profiles.resolve_user(p) for p in keys_of}
+    return everyone, seen
+
+
+def _guard(db, prof, user_id, family):
+    """Every reason not to use, or to bind, a profile's cache with this Immich user."""
+    profiles.check_google(prof, store.get_meta(db, "google_account"))
+    if user_id:
+        immich.check_pinned(db, user_id)
+    profiles.check_shared_user(prof, user_id, *family)
+
+
+def _announce(db, prof, was_bound):
+    if not was_bound:
+        name = store.get_meta(db, "immich_user_name") or "(unnamed)"
+        print(f"profile {prof.name} is now bound to Immich user {name} (user {store.get_meta(db, 'immich_user_id')})")
+
+
 def cmd_index(args):
-    prof, _ = _setup(args)
+    prof, everyone = _setup(args)
     db = _open(args.db)
     if prof:
         url, key = _connection(prof)
         if not key:
             raise immich.ImmichError(f"{prof.key_label} is not set")
+        _guard(db, prof, immich.whoami(url, key)[0], _family(prof, everyone))
+        was_bound = store.get_meta(db, "immich_user_id")
         n = immich.refresh_index(db, config=(url, key), pinned=True)
+        _announce(db, prof, was_bound)
     else:
         n = immich.refresh_index(db)
     print(f"Immich index: {n} assets of {_owner_label(db)} in {args.db}")
@@ -106,7 +130,7 @@ def _owner_label(db):
     return f"{o['userName'] or '(unnamed)'} (user {o['userId']}) on {store.get_meta(db, 'immich_server')}"
 
 
-def _ensure_index(db, args, prof=None):
+def _ensure_index(db, args, prof=None, family=None):
     """Refresh or reuse the cache; return the (server, user id, indexed_at) that was verified."""
     indexed_at = store.get_meta(db, "immich_indexed_at")
     built_for = (store.get_meta(db, "immich_server"), store.get_meta(db, "immich_user_id"))
@@ -114,6 +138,8 @@ def _ensure_index(db, args, prof=None):
     tag = f"[{prof.name}] " if prof else ""
     # A refused or failed user lookup ends the run; it never falls back to the cache.
     current = (immich.normalise_url(url), immich.whoami(url, key)[0]) if url else None
+    if prof:
+        _guard(db, prof, current[1] if current else built_for[1], family)
     if args.refresh_index:
         why = "forced by --refresh-index"
     elif store.immich_count(db) == 0:
@@ -138,6 +164,8 @@ def _ensure_index(db, args, prof=None):
             immich.refresh_index(db)
         indexed_at = store.get_meta(db, "immich_indexed_at")
         print(f"{tag}Immich index refreshed ({why}); indexed at {indexed_at}, {_owner_label(db)}")
+        if prof:
+            _announce(db, prof, built_for[1])
     else:
         offline = "" if current else " (offline: not checked against a key)"
         print(f"{tag}Immich index reused{offline}: indexed at {indexed_at}, {immich.index_age_hours(indexed_at):.1f} h old, "
@@ -145,15 +173,15 @@ def _ensure_index(db, args, prof=None):
     return (*(current or built_for), indexed_at)
 
 
-def _others(args, prof, everyone, accepted_only=False):
+def _others(args, prof, family, accepted_only=False):
     """Open the other profiles' indexes, each with its own key: ([(match.Other, verified)], skipped names)."""
     found, skipped = [], []
-    for p, accepted in profiles.others(everyone, prof) if prof else ():
+    for p, accepted in profiles.others(family[0], prof) if prof else ():
         if accepted_only and not accepted:
             continue
         try:
             db = _open(p.db_path)
-            verified = _ensure_index(db, args, p)
+            verified = _ensure_index(db, args, p, family)
         except (immich.ImmichError, ValueError, OSError, sqlite3.Error) as e:
             if accepted:
                 raise immich.ImmichError(f"copies from {p.name} are accepted (accept_from), "
@@ -207,14 +235,17 @@ def _scope_filter(records, args):
 def cmd_match(args):
     prof, everyone = _setup(args)
     db = _open(args.db)
-    verified = _ensure_index(db, args, prof)
+    family = _family(prof, everyone, everyone.values())
+    verified = _ensure_index(db, args, prof, family)
     records, account = _load_inventories(args.inventory, prof)
     records, scope = _scope_filter(records, args)
+    if prof:
+        profiles.bind_google(db, prof)
     opts = match.Options(
         date_tolerance_ms=match.parse_tolerance(args.date_tolerance) if args.date_tolerance else 0,
         exact_checksum=args.exact_checksum, only_quota=args.only_quota,
     )
-    others, skipped = _others(args, prof, everyone)
+    others, skipped = _others(args, prof, family)
     with _reading_all(db, verified, others) as owner:
         decisions = match.decide(db, records, opts, [o for o, _ in others])
         label, count = _owner_label(db), store.immich_count(db)
@@ -242,24 +273,37 @@ def cmd_match(args):
 def cmd_missing(args):
     prof, everyone = _setup(args)
     db = _open(args.db)
-    verified = _ensure_index(db, args, prof)
+    read = [p for p in everyone.values() if p is prof or p.name in prof.accept_from] if prof else []
+    family = _family(prof, everyone, read)
+    verified = _ensure_index(db, args, prof, family)
     records, account = _load_inventories(args.inventory, prof)
     records, scope = _scope_filter(records, args)
+    if prof:
+        profiles.bind_google(db, prof)
     if not args.include_not_owned:
         records = [r for r in records if r.get("isOwned") is True]
-    others, _ = _others(args, prof, everyone, accepted_only=True)
+    others, _ = _others(args, prof, family, accepted_only=True)
+    missing, covered = [], Counter()
     with _reading_all(db, verified, others) as owner:
-        held = [db, *(o.db for o, _ in others)]
-        missing = [r for r in records if not any(match.in_immich(d, r) for d in held)]
+        for r in records:
+            if match.in_immich(db, r):
+                continue
+            holder = next((o.label for o, _ in others if match.holds_copy(o.db, r)), None)
+            if holder:
+                covered[holder] += 1
+            else:
+                missing.append(r)
     os.makedirs(args.out, exist_ok=True)
     path, text = report.write_missing(missing, account, scope, args.out, owner)
     print(f"Google items in scope: {len(records)}  missing from Immich: {len(missing)}")
+    for name, n in sorted(covered.items()):
+        print(f"not listed because {name} holds a copy: {n}")
     print(text)
     print(f"plan: {path}  (download plan only: the userscript's \"Download from plan\" reads it; it cannot trash)")
 
 
 def cmd_albums(args):
-    prof, _ = _setup(args)
+    prof, everyone = _setup(args)
     db = _open(args.db)
     found, account = albums.load(args.albums)
     _check_account(account, prof, "the album export")
@@ -275,7 +319,9 @@ def cmd_albums(args):
         api = albums.Api(config)
     else:
         api = albums.Api()
-    verified = _ensure_index(db, args, prof)
+    verified = _ensure_index(db, args, prof, _family(prof, everyone))
+    if prof:
+        profiles.bind_google(db, prof)
     existing = api.owned_albums()
     with _reading(db, verified) as owner:
         plans = albums.build(db, found, existing, args.only, args.exclude)
@@ -295,8 +341,11 @@ def cmd_albums(args):
 
 
 def cmd_report(args):
-    _setup(args)
+    prof, _ = _setup(args)
     db = _open(args.db)
+    google = store.get_meta(db, "google_account")
+    if prof:
+        profiles.check_google(prof, google)
     rows = db.execute("SELECT data FROM decisions").fetchall()
     if not rows:
         raise SystemExit("no stored decisions; run `match` first")
@@ -309,6 +358,8 @@ def cmd_report(args):
     else:
         header = ("Immich index owner: not recorded (decisions from an earlier version, which may rest on a "
                   "partner's copy); re-run `match`\n")
+    if prof and google:
+        header += f"Google account: {google}\n"
     print(report.write_outputs(decisions, args.out, header))
 
 
@@ -317,9 +368,10 @@ def cmd_profiles(args):
         raise ValueError("--db has no effect on `profiles check`: each profile has its own cache")
     everyone = profiles.load(args.profiles or profiles.FILE)
     chosen = everyone.values() if args.profile is None else [profiles.get(everyone, args.profile)]
+    seen = {p.name: profiles.resolve_user(p) for p in everyone.values()}
     ok = True
     for p in chosen:
-        lines, usable = profiles.check(p)
+        lines, usable = profiles.check(p, everyone, seen)
         print("\n".join(lines))
         ok = ok and usable
     return 0 if ok else 1

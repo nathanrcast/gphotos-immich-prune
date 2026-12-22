@@ -173,6 +173,13 @@ class Loading(unittest.TestCase):
     def test_google_is_one_address(self):
         self.rejected("one account address", section("alice", google="alice@example.com bob@example.com"))
 
+    def test_same_immich_as(self):
+        got = self.load(section("alice", same_immich_as="bob") + section("bob", URL + "/"))
+        self.assertEqual(got["alice"].same_immich_as, "bob")
+        for name in ("alice", "dave"):
+            self.rejected("must name one other profile", section("alice", same_immich_as=name), section("bob"))
+        self.rejected("another immich_url", section("alice", same_immich_as="bob"), section("bob", OTHER_URL))
+
     def test_unknown_and_self_accept_from(self):
         self.rejected("unknown profile carol", section("alice", accept_from="carol"))
         self.rejected("names itself", section("alice", accept_from="alice"))
@@ -223,6 +230,8 @@ class Loading(unittest.TestCase):
     def test_one_variable_never_serves_two_servers(self):
         self.rejected("share a key_env but not a server", section("alice", key_env="K"),
                       section("bob", OTHER_URL, key_env="K"))
+        self.rejected("share a key_env but not a server", section("alice", key_env="K"),
+                      section("bob", OTHER_URL, key_env="k"))
         self.load(section("alice", key_env="K") + section("bob", URL + "/", key_env="K"))
 
 
@@ -353,6 +362,17 @@ class Binding(Case):
         with mock.patch.object(immich, "iter_pages", pages):
             self.assert_refused("another Immich user", "index", "--profile", "alice")
         self.assertEqual(self.bound(), "bob-id")
+
+    def test_bound_by_another_run_during_a_match(self):
+        real = immich.iter_pages
+
+        def pages(url, key):
+            self.set_meta("alice", "immich_user_id", "carol-id")
+            yield from real(url, key)
+
+        with mock.patch.object(immich, "iter_pages", pages):
+            self.assert_refused("another Immich user")
+        self.assertEqual(self.bound(), "carol-id")
 
     def test_same_user_on_a_new_address_is_reindexed(self):
         self.assertEqual(self.match(), 0)
@@ -581,6 +601,226 @@ class ProfilesCheck(Case):
         for res in ({}, [], {"permissions": "all"}, {"permissions": [1]}):
             with mock.patch.object(immich, "_request", return_value=res), self.assertRaises(immich.ImmichError):
                 immich.key_permissions(URL, "k")
+
+
+class SameImmichUser(Case):
+    REFUSAL = "profiles alice and bob are the same Immich user"
+
+    def setUp(self):
+        super().setUp()
+        self.api.give("bob-secret")
+        self.write("a.json", {"kind": "albums", "account": GOOGLE, "albums": []})
+
+    def bind_bob(self):
+        self.assertEqual(self.cli("index", "--profile", "bob"), 0, self.stderr)
+
+    def wrong_key(self):
+        self.env["IMMICH_API_KEY_ALICE"] = "bob-secret"
+
+    def test_bobs_key_in_alices_variable_at_first_use(self):
+        self.wrong_key()
+        self.assertEqual(self.cli("profiles", "check"), 1)
+        self.assertEqual(self.stdout.count("status: UNUSABLE"), 2, self.stdout)
+        self.assertIn(self.REFUSAL, self.stdout)
+        self.assert_refused(self.REFUSAL)
+        self.assertIn("IMMICH_API_KEY_ALICE or IMMICH_API_KEY_BOB", self.stderr)
+        self.assertIn("same_immich_as = bob", self.stderr)
+        self.assertIsNone(self.bound())
+
+    def test_check_of_one_profile_still_sees_the_others_keys(self):
+        self.wrong_key()
+        self.assertEqual(self.cli("profiles", "check", "--profile", "alice"), 1)
+        self.assertIn(self.REFUSAL, self.stdout)
+
+    def test_every_command_refuses_before_binding(self):
+        self.bind_bob()
+        self.wrong_key()
+        for argv in (("match", "inv.json"), ("missing", "inv.json"), ("albums", "a.json"), ("index",)):
+            self.assert_refused(self.REFUSAL, *argv, "--profile", "alice")
+            self.assertIsNone(self.bound())
+
+    def test_missing_compares_with_accepted_keys(self):
+        self.accept()
+        self.wrong_key()
+        self.assert_refused(self.REFUSAL, "missing", "inv.json", "--profile", "alice")
+        self.assertIsNone(self.bound())
+
+    def test_two_addresses_of_one_server_do_not_hide_it(self):
+        self.ini(section("alice"), section("bob", OTHER_URL))
+        self.wrong_key()
+        self.assert_refused(self.REFUSAL)
+
+    def test_first_binding_names_the_user_once(self):
+        self.wrong_key()
+        line = "profile alice is now bound to Immich user Bob (user bob-id)"
+        self.assertEqual(self.cli("index", "--profile", "alice"), 0, self.stderr)
+        self.assertIn(line, self.stdout)
+        self.assertEqual(self.cli("index", "--profile", "alice"), 0, self.stderr)
+        self.assertNotIn("now bound", self.stdout)
+        self.assert_refused(self.REFUSAL)
+        self.assertIn("delete the cache bound by the wrong key (.cache/alice/prune.db)", self.stderr)
+
+    def test_match_announces_its_binding(self):
+        self.assertEqual(self.match(), 0, self.stderr)
+        self.assertIn("profile alice is now bound to Immich user Alice", self.stdout)
+        self.assertIn("[bob] Immich index refreshed", self.stdout)
+        self.assertIn("profile bob is now bound to Immich user Bob", self.stdout)
+        self.assertEqual(self.match(), 0, self.stderr)
+        self.assertNotIn("now bound", self.stdout)
+
+    def test_offline_compares_the_caches(self):
+        self.assertEqual(self.match(), 0, self.stderr)
+        os.remove("out/alice/plan.json")
+        self.set_meta("alice", "immich_user_id", "bob-id")
+        self.env = {}
+        self.assert_refused(self.REFUSAL)
+
+    def test_either_profile_may_declare_it(self):
+        self.wrong_key()
+        for alice, bob in (({"same_immich_as": "bob"}, {}), ({}, {"same_immich_as": "alice"})):
+            self.ini(section("alice", **alice), section("bob", **bob))
+            self.assertEqual(self.match(), 0, self.stderr)
+            self.assertEqual(self.outcome(), [("trash", "matched", "")])
+            self.assertEqual(self.cli("profiles", "check"), 0, self.stdout)
+
+    def test_one_person_with_two_google_accounts(self):
+        self.ini(section("alice", key_env="K"), section("bob", key_env="K", same_immich_as="alice"))
+        self.env = {"K": "alice-secret"}
+        self.api.give("alice-secret")
+        self.inventory([rec()], "bob@example.com", "bob.json")
+        self.assertEqual(self.match(), 0, self.stderr)
+        self.assertEqual(self.match(who="bob", inv="bob.json"), 0, self.stderr)
+        self.assertEqual(len(self.plan("bob")["items"]), 1)
+
+    def test_twins_among_the_other_accounts(self):
+        three = (section("bob"), section("carol"))
+        self.env["IMMICH_API_KEY_CAROL"] = "bob-secret"
+        self.ini(section("alice"), *three)
+        self.assertEqual(self.match(), 0, self.stderr)
+        self.assertEqual(self.stdout.count("account was not checked"), 2)
+        os.remove("out/alice/plan.json")
+        self.ini(section("alice", accept_from="bob"), *three)
+        self.assert_refused("profiles bob and carol are the same Immich user")
+
+
+class GoogleBinding(Case):
+    MESSAGE = "belongs to Google account alice@example.com"
+
+    def setUp(self):
+        super().setUp()
+        self.api.give("alice-secret")
+        self.albums = {"kind": "albums", "account": GOOGLE, "albums": []}
+        self.write("a.json", self.albums)
+
+    def stored(self):
+        with contextlib.closing(sqlite3.connect(".cache/alice/prune.db")) as db:
+            return dict(db.execute("SELECT k, v FROM meta")).get("google_account")
+
+    def swap(self):
+        self.ini(section("alice", google="bob@example.com"), section("bob", google=GOOGLE))
+        self.inventory([rec()], "bob@example.com")
+        self.write("a.json", dict(self.albums, account="bob@example.com"))
+
+    def test_swapped_google_accounts(self):
+        self.assertEqual(self.match(), 0, self.stderr)
+        os.remove("out/alice/plan.json")
+        self.swap()
+        for argv in (("match", "inv.json"), ("missing", "inv.json"), ("albums", "a.json"), ("index",), ("report",)):
+            self.assert_refused(self.MESSAGE, *argv, "--profile", "alice")
+        self.assertIn("use a new profile name", self.stderr)
+        self.assertEqual(self.cli("profiles", "check", "--profile", "alice"), 1)
+        self.assertIn(self.MESSAGE, self.stdout)
+
+    def test_each_command_that_accepts_an_export_binds_it(self):
+        for argv in (("match", "inv.json"), ("missing", "inv.json"), ("albums", "a.json")):
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(".cache/alice/prune.db")
+            self.assertEqual(self.cli(*argv, "--profile", "alice"), 0, self.stderr)
+            self.assertEqual(self.stored(), GOOGLE)
+
+    def test_case_does_not_matter(self):
+        self.assertEqual(self.match(), 0, self.stderr)
+        self.ini(section("alice", google="ALICE@example.com"), section("bob"))
+        self.assertEqual(self.match(), 0, self.stderr)
+
+    def test_a_typo_is_not_locked_in(self):
+        self.ini(section("alice", google="alise@example.com"), section("bob"))
+        self.assertEqual(self.cli("index", "--profile", "alice"), 0, self.stderr)
+        self.assert_refused("not from the Google account")
+        self.assertIsNone(self.stored())
+        self.ini(section("alice"), section("bob"))
+        self.assertEqual(self.match(), 0, self.stderr)
+
+    def test_bound_by_another_run_meanwhile(self):
+        real = cli._load_inventories
+
+        def bound_first(paths, prof=None):
+            self.set_meta("alice", "google_account", "carol@example.com")
+            return real(paths, prof)
+
+        with mock.patch.object(cli, "_load_inventories", bound_first):
+            self.assert_refused("belongs to Google account carol@example.com")
+
+    def test_accepted_account_with_another_google_account(self):
+        self.accept()
+        self.inventory([rec()], "bob@example.com", "bob.json")
+        self.assertEqual(self.match(who="bob", inv="bob.json"), 0, self.stderr)
+        self.accept(google="carol@example.com")
+        self.assert_refused("copies from bob are accepted")
+
+    def test_report_names_the_account(self):
+        self.assertEqual(self.match(), 0, self.stderr)
+        self.assertEqual(self.cli("report", "--profile", "alice"), 0, self.stderr)
+        self.assertIn("Google account: alice@example.com", self.stdout)
+
+
+class MissingWithAcceptedAccounts(Case):
+    LATER = "2020-09-13T15:00:00.000Z"
+
+    def setUp(self):
+        super().setUp()
+        self.accept()
+
+    def missing(self):
+        self.assertEqual(self.cli("missing", "inv.json", "--profile", "alice"), 0, self.stderr)
+        return len(json.loads(self.read("out/alice/download-plan.json"))["downloads"])
+
+    def test_a_different_photo_of_bobs_does_not_hide_alices(self):
+        self.api.give("bob-secret", localDateTime=self.LATER, fileCreatedAt=self.LATER)
+        self.assertEqual(self.missing(), 1)
+        self.assertNotIn("not listed", self.stdout)
+
+    def test_a_good_copy_of_bobs_is_reported_per_owner(self):
+        self.api.give("bob-secret")
+        self.assertEqual(self.missing(), 0)
+        self.assertIn("not listed because bob holds a copy: 1", self.stdout)
+
+    def test_the_same_bytes_count(self):
+        self.inventory([rec(dedupKey="AQEBAQEBAQEBAQEBAQEBAQEBAQE")])
+        self.api.give("bob-secret", originalFileName="renamed.jpg", checksum="AQEBAQEBAQEBAQEBAQEBAQEBAQE=")
+        self.assertEqual(self.missing(), 0)
+
+    def test_the_loose_test_stays_for_the_own_library(self):
+        self.api.give("alice-secret", localDateTime=self.LATER, fileCreatedAt=self.LATER)
+        self.assertEqual(self.missing(), 0)
+        self.assertNotIn("not listed", self.stdout)
+
+
+class ProfilesFolder(Case):
+    def test_cache_and_pin_stay_with_the_profiles_file(self):
+        self.assertEqual(self.match(), 0, self.stderr)
+        home = os.getcwd()
+        os.mkdir("elsewhere")
+        os.chdir("elsewhere")
+        self.addCleanup(os.chdir, home)
+        argv = ("match", "../inv.json", "--profile", "alice", "--profiles", "../profiles.ini")
+        self.assertEqual(self.cli(*argv), 0, self.stderr)
+        self.assertNotIn("now bound", self.stdout)
+        self.assertFalse(os.path.exists(".cache"))
+        self.assertTrue(os.path.exists("out/alice/plan.json"))
+        self.env["IMMICH_API_KEY_ALICE"] = "carol-secret"
+        self.assertEqual(self.cli(*argv), 1)
+        self.assertIn("another Immich user", self.stderr)
 
 
 class NoSecrets(Case):

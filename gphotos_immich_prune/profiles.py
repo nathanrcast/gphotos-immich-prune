@@ -12,6 +12,7 @@ from . import immich, store
 
 FILE = "profiles.ini"
 REQUIRED = ("google", "immich_url", "key_env")
+OPTIONAL = ("accept_from", "same_immich_as")
 # Short and without dots or separators: a name becomes a directory, and an API key pasted here fails it.
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
 _VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -28,10 +29,12 @@ class Profile:
     immich_url: str
     key_env: str
     accept_from: tuple = ()
+    same_immich_as: str = ""
+    base: str = ""  # folder of the profiles file: the cache and its pins stay with it
 
     @property
     def db_path(self):
-        return os.path.join(".cache", self.name, "prune.db")
+        return os.path.join(self.base, ".cache", self.name, "prune.db")
 
     @property
     def out_dir(self):
@@ -91,8 +94,8 @@ def load(path=FILE):
             raise ValueError(f"{path}: two profile names differ only in case: {name}")
         names.add(name.casefold())
         fields = dict(parser.items(name))
-        if set(fields) - set(REQUIRED) - {"accept_from"}:
-            raise ValueError(f"[{name}] has an unknown field; allowed: {', '.join(REQUIRED)}, accept_from")
+        if set(fields) - set(REQUIRED) - set(OPTIONAL):
+            raise ValueError(f"[{name}] has an unknown field; allowed: {', '.join(REQUIRED + OPTIONAL)}")
         for f in REQUIRED:
             if not fields.get(f):
                 raise ValueError(f"[{name}] is missing {f}")
@@ -110,7 +113,8 @@ def load(path=FILE):
             raise ValueError(f"[{name}] and [{first[1]}] share a key_env but not a server; "
                              "a key would be sent to the other profile's server")
         accept = tuple(dict.fromkeys(x.strip() for x in fields.get("accept_from", "").split(",") if x.strip()))
-        out[name] = Profile(name, google, url, var, accept)
+        out[name] = Profile(name, google, url, var, accept, fields.get("same_immich_as", ""),
+                            os.path.dirname(path))
 
     if not out:
         raise ValueError(f"{path} has no profiles")
@@ -122,6 +126,13 @@ def load(path=FILE):
                 shown = f" {other}" if _NAME.fullmatch(other) else ""
                 raise ValueError(f"[{p.name}] accept_from names an unknown profile{shown}; "
                                  f"use a comma-separated list of: {', '.join(out)}")
+        same = p.same_immich_as
+        if same:
+            if same == p.name or same not in out:
+                raise ValueError(f"[{p.name}] same_immich_as must name one other profile of: {', '.join(out)}")
+            if immich.normalise_url(out[same].immich_url) != immich.normalise_url(p.immich_url):
+                raise ValueError(f"[{p.name}] same_immich_as names [{same}], which has another immich_url; "
+                                 "one Immich account is on one server, so write the same address in both")
     return out
 
 
@@ -137,7 +148,60 @@ def others(all_profiles, prof):
     return [(all_profiles[n], True) for n in prof.accept_from] + [(p, False) for p in rest]
 
 
-def check(prof):
+def cached(prof, key):
+    """A meta value of the profile's cache, without creating one."""
+    if not os.path.exists(prof.db_path):
+        return None
+    db = store.connect(prof.db_path)
+    try:
+        return store.get_meta(db, key)
+    finally:
+        db.close()
+
+
+def resolve_user(prof):
+    """The Immich user id the profile's key has now, or None if it can't be told."""
+    try:
+        key = prof.key()
+        return immich.whoami(prof.immich_url, key)[0] if key else None
+    except (immich.ImmichError, ValueError, OSError):
+        return None
+
+
+def check_google(prof, bound):
+    if bound and bound.casefold() != prof.google.casefold():
+        raise ValueError(f"the cache of profile {prof.name} belongs to Google account {bound}, but the profiles "
+                         "file now names another; restore it, or use a new profile name")
+
+
+def bind_google(db, prof):
+    """Called once an export of the profile's account was accepted, so a typo alone is never locked in."""
+    db.execute("INSERT OR IGNORE INTO meta VALUES ('google_account', ?)", (prof.google,))
+    db.commit()
+    check_google(prof, store.get_meta(db, "google_account"))
+
+
+def check_shared_user(prof, user_id, everyone, seen):
+    """Refuse an Immich user shared with another profile unless one of the two says so.
+
+    `seen` holds the users of keys read in this run; the caches add what earlier runs bound. The server is left
+    out of the comparison on purpose: one server can be reached by two addresses.
+    """
+    if not user_id:
+        return
+    for other in everyone.values():
+        if other.name == prof.name or prof.same_immich_as == other.name or other.same_immich_as == prof.name:
+            continue
+        if user_id in (seen.get(other.name), cached(other, "immich_user_id")):
+            paths = " or ".join(p.db_path for p in (prof, other) if cached(p, "immich_user_id") == user_id)
+            stale = f", and delete the cache bound by the wrong key ({paths})" if paths else ""
+            raise immich.ImmichError(
+                f"profiles {prof.name} and {other.name} are the same Immich user. If a key is wrong, fix "
+                f"{prof.key_label} or {other.key_label}{stale}. If they are one person with two Google accounts, "
+                f"add `same_immich_as = {other.name}` to [{prof.name}]")
+
+
+def check(prof, everyone, seen):
     """(report lines, usable) for `profiles check`. Read-only."""
     lines, usable = [f"[{prof.name}]"], True
 
@@ -146,15 +210,22 @@ def check(prof):
         usable = False
         lines.append(f"  {text}")
 
-    bound = None
+    bound = cached(prof, "immich_user_id")
     if os.path.exists(prof.db_path):
-        db = store.connect(prof.db_path)
-        bound = store.get_meta(db, "immich_user_id")
-        age = immich.index_age_hours(store.get_meta(db, "immich_indexed_at"))
-        db.close()
+        age = immich.index_age_hours(cached(prof, "immich_indexed_at"))
         index = "index: no complete refresh yet" if age is None else f"index: {age:.1f} h old"
     else:
         index = "index: not built yet"
+    try:
+        check_google(prof, cached(prof, "google_account"))
+    except ValueError as e:
+        fail(f"error: {e}")
+    for user_id in dict.fromkeys((seen.get(prof.name), bound)):
+        try:
+            check_shared_user(prof, user_id, everyone, seen)
+        except immich.ImmichError as e:
+            fail(f"error: {e}")
+            break
 
     try:
         key = prof.key()

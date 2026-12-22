@@ -143,6 +143,11 @@ def in_immich(db, rec):
     return ""
 
 
+def holds_copy(db, rec):
+    """Stricter than `in_immich`, for another person's library: the same bytes, or a copy good enough to trash on."""
+    return bool(_exact_candidates(db, rec)) or decide_one(db, rec, Options()).decision == "trash"
+
+
 def _base(rec, decision, reason, tier="", immich_id="", note=""):
     return Decision(
         media_key=rec.get("mediaKey", ""), dedup_key=rec.get("dedupKey", ""),
