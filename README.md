@@ -194,7 +194,7 @@ Recreates your **non-shared** Google albums in Immich, whether or not the photos
 How it behaves:
 
 - **Only adds.** It creates albums and adds photos. It never removes, renames or shares anything in Immich, and changes nothing in Google. Re-running is safe.
-- **Existing albums:** an Immich album with the same title is filled rather than duplicated, unless it is shared (that would expose private photos) or several albums have that title. Those are skipped, with the reason in the table.
+- **Existing albums:** an Immich album with the same title is filled rather than duplicated, unless it is shared, even if only since an earlier copy (that would expose private photos), or several albums have that title. Those are skipped, with the reason in the table.
 - **Matching** is by checksum, then filename and time within 2 seconds, then filename, dimensions and a date within a day if exactly one Immich photo fits. Anything less certain is listed as `ambiguous` and not added.
 - **Not copied:** album descriptions, covers, text and custom order. Untitled albums are skipped.
 - If the export log says items have no filename, add `--inventory google-inventory-alice-*.json`.
