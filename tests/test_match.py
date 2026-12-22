@@ -3,6 +3,7 @@ import hashlib
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -55,6 +56,91 @@ class KeepRules(unittest.TestCase):
     def test_unknown_album_info_keep(self):
         d = one(rec(inSharedAlbum=None), [asset()])
         self.assertEqual((d.decision, d.reason), ("keep", "unknown_album_info"))
+
+
+class OtherAccounts(unittest.TestCase):
+    def index(self, user, *assets):
+        db = store.connect()
+        for a in assets:
+            store.add_asset(db, a)
+        if user:
+            store.set_meta(db, "immich_user_id", user)
+        return db
+
+    def decide(self, records, own=(), others=(), **opts):
+        others = [match.Other(label, self.index(f"{label}-id", *assets), accepted)
+                  for label, accepted, assets in others]
+        return match.decide(self.index("own-id", *own), records, match.Options(**opts), others)
+
+    def only(self, *a, **kw):
+        d = self.decide([kw.pop("r", rec())], *a, **kw)[0]
+        return d.decision, d.reason, d.owner
+
+    def test_accepted_copy_is_trash_and_unaccepted_is_not(self):
+        self.assertEqual(self.only(others=[("bob", True, [asset()])]), ("trash", "matched", "bob"))
+        self.assertEqual(self.only(others=[("bob", False, [asset()])]), ("keep", "other_account", "bob"))
+        self.assertEqual(self.only(others=[("bob", False, [])]), ("keep", "unmatched", ""))
+
+    def test_accepted_accounts_first_in_order_then_the_rest(self):
+        copies = [("carol", False, [asset()]), ("bob", True, [asset()]), ("dave", True, [asset()])]
+        self.assertEqual(self.only(others=copies), ("trash", "matched", "bob"))
+
+    def test_own_copy_wins(self):
+        self.assertEqual(self.only([asset()], [("bob", True, [asset()])]), ("trash", "matched", ""))
+
+    def test_only_a_trash_counts_from_another_account(self):
+        small = asset(exif={"fileSizeInByte": 10})
+        own = [asset(livePhotoVideoId=None, exif={"fileSizeInByte": 10})]
+        self.assertEqual(self.only(own, [("bob", True, [small])]), ("keep", "degraded", ""))
+        self.assertEqual(self.only(own, [("bob", False, [small])]), ("keep", "degraded", ""))
+
+    def test_every_missing_copy_reason_reaches_an_accepted_account(self):
+        later = "2020-09-13T15:00:00.000Z"
+        video = rec(duration=10_000)
+        live = rec(isLivePhoto=True)
+        for r, own, good in (
+            (rec(), [], asset()),
+            (rec(), [asset(localDateTime=later, fileCreatedAt=later)], asset()),
+            (rec(), [asset(exif={"fileSizeInByte": 10})], asset()),
+            (video, [asset(duration="0:00:30.00000")], asset(duration="0:00:10.00000")),
+            (live, [asset()], asset(livePhotoVideoId="v")),
+        ):
+            self.assertEqual(self.only(own, [("bob", True, [good])], r=r), ("trash", "matched", "bob"))
+        self.assertEqual({"unmatched", "near_miss", "degraded", "duration_mismatch", "live_photo_no_video"},
+                         set(match.OTHER_ACCOUNT_REASONS))
+
+    def test_policy_keeps_never_reach_another_account(self):
+        for kw in ({"inSharedAlbum": True}, {"inSharedAlbum": None}, {"isOwned": False}, {"isOwned": None},
+                   {"timestamp": None}):
+            looked = []
+            real = match.decide_one
+
+            def spy(db, r, opts):
+                looked.append(db)
+                return real(db, r, opts)
+
+            with mock.patch.object(match, "decide_one", spy):
+                got = self.only(others=[("bob", True, [asset()]), ("carol", False, [asset()])], r=rec(**kw))
+            self.assertEqual((got[0], got[2], len(looked)), ("keep", "", 1))
+
+    def test_many_to_one_is_grouped_by_owner_and_id(self):
+        two = [rec(), rec(mediaKey="m2", dedupKey="d2", fileName="IMG_0002.JPG")]
+        second = asset(originalFileName="IMG_0002.JPG")
+        ds = self.decide(two, [asset()], [("bob", True, [second])])
+        self.assertEqual([(d.decision, d.owner) for d in ds], [("trash", ""), ("trash", "bob")])
+        ds = self.decide([rec(), rec(mediaKey="m2")], others=[("bob", True, [asset()])])
+        self.assertEqual([d.reason for d in ds], ["many_to_one"] * 2)
+
+    def test_two_labels_for_one_user_are_one_owner(self):
+        own = self.index("own-id", asset())
+        same = self.index("own-id", asset(originalFileName="IMG_0002.JPG"))
+        two = [rec(), rec(mediaKey="m2", fileName="IMG_0002.JPG")]
+        ds = match.decide(own, two, others=[match.Other("alice2", same, True)])
+        self.assertEqual([d.reason for d in ds], ["many_to_one"] * 2)
+
+    def test_only_quota_runs_last(self):
+        got = self.only(others=[("bob", True, [asset()])], r=rec(takesUpSpace=False), only_quota=True)
+        self.assertEqual(got, ("keep", "only_quota_free", "bob"))
 
 
 class Matching(unittest.TestCase):
