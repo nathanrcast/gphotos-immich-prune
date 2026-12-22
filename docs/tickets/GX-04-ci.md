@@ -1,6 +1,6 @@
 # GX-04: CI and PR template
 
-**Status:** TODO · **Wave:** 0 · **Depends on:** – · **Size:** S · **Risk:** –
+**Status:** IN REVIEW · **Wave:** 0 · **Depends on:** – · **Size:** S · **Risk:** –
 
 ## Goal
 Every PR runs the gate, and every PR body carries the review checklist.

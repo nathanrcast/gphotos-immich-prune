@@ -11,6 +11,8 @@ python3 -m unittest discover -s tests
 node --check userscript/gphotos-immich-prune.user.js
 ```
 
+CI (`.github/workflows/ci.yml`) runs the gate on every PR and on pushes to `main`.
+
 CLI: `python3 -m gphotos_immich_prune {index,match,missing,albums,report}` (needs `IMMICH_URL`, `IMMICH_API_KEY` for index/match/albums).
 
 ## Layout
