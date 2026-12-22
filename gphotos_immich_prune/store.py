@@ -4,13 +4,15 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 
+SCHEMA_VERSION = 1
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS immich (
   id TEXT PRIMARY KEY,
   name TEXT, name_key TEXT, checksum BLOB,
   local_ms INTEGER, utc_ms INTEGER,
   width INTEGER, height INTEGER, size INTEGER, duration_s REAL, type TEXT,
-  trashed INTEGER, offline INTEGER, live_video_id TEXT
+  trashed INTEGER, offline INTEGER, live_video_id TEXT, owner_id TEXT
 );
 CREATE INDEX IF NOT EXISTS immich_name ON immich(name_key);
 CREATE INDEX IF NOT EXISTS immich_sum ON immich(checksum);
@@ -35,7 +37,18 @@ def name_key(name):
 
 def connect(path=":memory:"):
     db = sqlite3.connect(path)
-    db.executescript(SCHEMA)
+    if db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+        # Older rows carry no owner: rebuild the index, keep album_map and decisions.
+        db.executescript(f"""
+            BEGIN;
+            DROP TABLE IF EXISTS immich;
+            {SCHEMA}
+            DELETE FROM meta WHERE k='immich_indexed_at';
+            PRAGMA user_version = {SCHEMA_VERSION};
+            COMMIT;
+        """)
+    else:
+        db.executescript(SCHEMA)
     return db
 
 
@@ -96,7 +109,7 @@ def add_asset(db, a):
     exif = a.get("exifInfo") or {}
     local_raw = a.get("localDateTime") or exif.get("dateTimeOriginal")
     db.execute(
-        "INSERT OR REPLACE INTO immich VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT OR REPLACE INTO immich VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             a["id"],
             a.get("originalFileName"),
@@ -112,6 +125,7 @@ def add_asset(db, a):
             1 if a.get("isTrashed") else 0,
             1 if a.get("isOffline") else 0,
             a.get("livePhotoVideoId"),
+            a.get("ownerId"),
         ),
     )
 
@@ -127,3 +141,8 @@ def get_meta(db, key):
 
 def set_meta(db, key, value):
     db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (key, value))
+
+
+def index_owner(db):
+    """Whose Immich assets the index holds, as written into plans."""
+    return {"userId": get_meta(db, "immich_user_id"), "userName": get_meta(db, "immich_user_name")}

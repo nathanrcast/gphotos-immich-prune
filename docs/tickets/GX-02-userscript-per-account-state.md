@@ -1,6 +1,6 @@
 # GX-02: Userscript — separate saved state per Google account
 
-**Status:** IN REVIEW · **Wave:** 0 · **Depends on:** PR #6 merged · **Size:** M · **Risk:** H
+**Status:** DONE (live check pending maintainer) · **Wave:** 0 · **Depends on:** PR #6 merged · **Size:** M · **Risk:** H
 
 ## Goal
 Two Google accounts in one browser (`/u/0`, `/u/1`) each keep their own progress and trash log, and a run stops if the account changes under it.
@@ -28,9 +28,9 @@ IndexedDB is per origin, so every account on photos.google.com shares the databa
 - plan account must equal the active account (exists today; add a test)
 
 ## Acceptance
-- [ ] Account B exports and resets with account A's records, cursors and trash log unchanged.
-- [ ] Progress saved by v0.4 for account A resumes after the update.
-- [ ] If the account changes between two calls, the second is not sent.
+- [x] Account B exports and resets with account A's records, cursors and trash log unchanged.
+- [x] Progress saved by v0.4 for account A resumes after the update.
+- [x] If the account changes between two calls, the second is not sent.
 - [ ] **[HUMAN]** `/u/0` and `/u/1` each export a small year; Stop and resume work for both.
 
 ## Do not

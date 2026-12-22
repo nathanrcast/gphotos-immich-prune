@@ -71,7 +71,7 @@ def write_outputs(decisions, outdir, header="", seed=None):
     return text
 
 
-def write_plan(decisions, records, account, scope, outdir):
+def write_plan(decisions, records, account, scope, outdir, owner):
     rec_by_key = {r.get("mediaKey"): r for r in records}
     items = []
     for d in decisions:
@@ -86,6 +86,7 @@ def write_plan(decisions, records, account, scope, outdir):
         "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "createdMs": int(time.time() * 1000),
         "account": account,
+        "immich": owner,
         "scope": scope,
         "inventoryHash": inventory_hash(records),
         "count": len(items),
@@ -97,7 +98,7 @@ def write_plan(decisions, records, account, scope, outdir):
     return path
 
 
-def write_missing(missing, account, scope, outdir):
+def write_missing(missing, account, scope, outdir, owner):
     """Write download-plan.json (key `downloads`, never `items`) and missing.csv; return (path, table)."""
     rows = sorted(missing, key=lambda r: (r.get("timestamp") is None, r.get("timestamp") or 0))
     downloads = [{"mediaKey": r.get("mediaKey"), "dedupKey": r.get("dedupKey"), "fileName": r.get("fileName"),
@@ -109,6 +110,7 @@ def write_missing(missing, account, scope, outdir):
         "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "createdMs": int(time.time() * 1000),
         "account": account,
+        "immich": owner,
         "scope": scope,
         "count": len(downloads),
         "totalBytes": total,

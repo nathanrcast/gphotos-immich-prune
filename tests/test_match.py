@@ -165,7 +165,7 @@ class DownloadPlan(unittest.TestCase):
         import tempfile
         from gphotos_immich_prune import report
         with tempfile.TemporaryDirectory() as d:
-            path, table = report.write_missing([rec(), rec(mediaKey="m2", timestamp=T - 5)], "acct", {}, d)
+            path, table = report.write_missing([rec(), rec(mediaKey="m2", timestamp=T - 5)], "acct", {}, d, {})
             plan = json.load(open(path))
             self.assertNotIn("items", plan)
             self.assertEqual(plan["kind"], "download")
@@ -177,7 +177,7 @@ class DownloadPlan(unittest.TestCase):
         import tempfile
         from gphotos_immich_prune import report
         with tempfile.TemporaryDirectory() as d:
-            path = report.write_plan([], [], "acct", {}, d)
+            path = report.write_plan([], [], "acct", {}, d, {})
             self.assertEqual(json.load(open(path))["kind"], "trash")
 
 
@@ -251,13 +251,14 @@ class PagingTests(unittest.TestCase):
         db = db or store.connect()
         log = logs.append if logs is not None else (lambda *_: None)
         env = {"IMMICH_URL": "http://immich.local:2283", "IMMICH_API_KEY": "k"}
-        with mock.patch.object(immich, "_post", fake_post), mock.patch.dict(os.environ, env):
+        with mock.patch.object(immich, "_post", fake_post), mock.patch.dict(os.environ, env), \
+                mock.patch.object(immich, "whoami", return_value=("u1", "Alice")):
             n = immich.refresh_index(db, log=log)
         return n, sent
 
     @staticmethod
     def _a(i):
-        return {"id": f"a{i}", "originalFileName": f"IMG_{i}.JPG"}
+        return {"id": f"a{i}", "originalFileName": f"IMG_{i}.JPG", "ownerId": "u1"}
 
     def test_cursor_paging(self):
         n, sent = self._run([
@@ -297,6 +298,7 @@ class PagingTests(unittest.TestCase):
         db = store.connect()
         env = {"IMMICH_URL": "http://immich.local:2283", "IMMICH_API_KEY": "k"}
         with mock.patch.object(immich, "_post", lambda *a, **k: {}), \
+                mock.patch.object(immich, "whoami", return_value=("u1", "Alice")), \
                 mock.patch.dict(os.environ, env):
             self.assertEqual(immich.refresh_index(db, log=lambda *_: None), 0)
 

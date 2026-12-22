@@ -36,7 +36,7 @@ Constraint that shapes the design: since 2025-03-31 the official Google Photos L
   - Export record per item: `mediaKey, dedupKey, timestamp, tzOffset, width, height, duration, fileName, size, takesUpSpace, isOwned, isLivePhoto, isOriginalQuality, inSharedAlbum`. Checkpointing and resume via IndexedDB (see Scale).
   - Probe: dumps raw + parsed records for 5 items and one shared album to console; changes nothing. Used to confirm field positions and whether `dedupKey` equals the base64 SHA-1 Immich stores.
 - `gphotos_immich_prune/` (Python ≥3.10, **stdlib only**, `pyproject.toml` console script `gphotos-immich-prune`):
-  - `immich.py` — pages `POST /api/search/metadata` (`withExif`, `withDeleted:false`) into a cached index: `id, originalFileName, checksum, localDateTime, fileCreatedAt, exif dims, fileSizeInByte, isTrashed, isOffline, livePhotoVideoId`. Key from `IMMICH_API_KEY` env (`asset.read` only); URL from `IMMICH_URL`. Never printed.
+  - `immich.py` — pages `POST /api/search/metadata` (`withExif`, `withDeleted:false`) into a cached index: `id, originalFileName, checksum, localDateTime, fileCreatedAt, exif dims, fileSizeInByte, isTrashed, isOffline, livePhotoVideoId`. Key from `IMMICH_API_KEY` env (`asset.read` and `user.read`); URL from `IMMICH_URL`. Never printed.
   - `match.py` — decisions (below). `cli.py` — `index`, `match`, `report` subcommands; `--refresh-index`.
 - `tests/test_match.py` — one focused file of fixture cases for the keep rules and match tiers (deletion tool → data-integrity rigor; nothing broader).
 - `README.md` (setup, the three steps, safety model, GPTK credit), `LICENSE` (MIT), `AGENTS.md`, `CLAUDE.md` (`@AGENTS.md`), `.gitignore` (`CLAUDE.local.md`, `*.json` outputs, `report.csv`, `.cache/`).
@@ -68,6 +68,6 @@ Userscript "Export albums" writes `google-albums-<name>.json` (non-shared, no sh
 1. `python3 -m unittest` in the repo.
 2. Probe on the real account → confirm field positions, `isShared`, and dedupKey vs a known Immich checksum (decides tier 1).
 3. Export **one small year first** (e.g. an early year). Reload the tab mid-export and confirm it resumes with no duplicates or gaps: the item count should equal Google's count for that year.
-4. `match` that year with an `asset.read` key, then read `summary.txt`. Check `sample.csv` against Immich and Google, plus ~10 "keep: shared" and ~10 near-miss rows.
+4. `match` that year with an `asset.read` + `user.read` key, then read `summary.txt`. Check `sample.csv` against Immich and Google, plus ~10 "keep: shared" and ~10 near-miss rows.
 5. Pilot trash with N=10. Confirm the items are in Google Trash, shared albums are unchanged, and one item restores from the log.
 6. Then export all years (overnight). Run a full report and review it per year, then trash year by year.
