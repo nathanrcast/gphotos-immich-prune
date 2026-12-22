@@ -13,12 +13,12 @@ report.csv
 sample.csv
 summary.txt
 plan.json
-probe.json
-trash-log.json
+probe*.json
+trash-log*.json
 google-inventory*.json
 missing.csv
 download-plan.json
-download-log.json
+download-log*.json
 google-albums*.json
 albums.csv
 album-items.csv
