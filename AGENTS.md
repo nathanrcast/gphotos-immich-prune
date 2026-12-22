@@ -1,6 +1,6 @@
 # gphotos-immich-prune — agent notes
 
-Trash Google Photos items that Immich provably already has. Browser userscript (export + trash) plus a stdlib-only Python matcher (dry run). Spec: `docs/design.md`.
+Trash Google Photos items that Immich provably already has. Browser userscript (export + trash) plus a stdlib-only Python matcher (dry run). Spec: `docs/design.md`. Family/extension plan: `docs/extension_plan.md`; tickets and status: `docs/tickets/README.md`; review process: `docs/workflow.md`.
 
 ## Commands
 
