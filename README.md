@@ -6,7 +6,7 @@ Free up Google Photos storage after moving your library to [Immich](https://immi
 
 It also works the other way: it can list everything Google has that Immich doesn't, and have Google build zips of those items so you can backfill Immich before you prune. And it can copy your non-shared Google albums to Immich.
 
-> **Status: alpha (userscript v0.6).** The matcher is tested, and the export, match and trash flow has run against a real library of about 40,000 items. The browser side talks to undocumented Google Photos endpoints, and the zip download is newer and less proven. Album copying is new and has not yet run on a real account. Run **Probe** first, pilot with 10 items (or 1 zip), and keep your Immich backups healthy. Reports from Probe runs are welcome as issues (strip your filenames first).
+> **Status: alpha (userscript v0.7).** The matcher is tested, and the export, match and trash flow has run against a real library of about 40,000 items. The browser side talks to undocumented Google Photos endpoints, and the zip download is newer and less proven. Album copying is new and has not yet run on a real account. Run **Probe** first, pilot with 10 items (or 1 zip), and keep your Immich backups healthy. Reports from Probe runs are welcome as issues (strip your filenames first).
 
 ## Contents
 
@@ -85,7 +85,7 @@ python3 -m gphotos_immich_prune --help        # run from the checkout
 # or: pip install .   →   gphotos-immich-prune --help
 ```
 
-**Upgrading:** `plan.json` files made by earlier versions may rest on a partner's copy, because partner assets shared into your timeline counted as yours. After upgrading, re-run `match` and don't load an older plan.
+**Upgrading:** `plan.json` files made by earlier versions may rest on a partner's copy, because partner assets shared into your timeline counted as yours. Update the CLI (`git pull`) as well as the userscript, which updates itself, then re-run `match`. The userscript refuses a trash plan without an Immich owner, as older CLIs wrote them. It shows which Immich account a plan was checked against: read that before typing the count.
 
 **Immich API key** — Immich → Account Settings → API Keys → New key, grant only `asset.read` and `user.read` (plus the ones listed under [Copy albums to Immich](#copy-albums-to-immich) if you use it). Then:
 

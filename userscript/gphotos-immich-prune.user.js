@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         gphotos-immich-prune
 // @namespace    https://github.com/nathanrcast/gphotos-immich-prune
-// @version      0.6.0
+// @version      0.7.0
 // @description  Export a Google Photos inventory, then move Immich-verified items to Google Trash. Trash from plan is the only action that changes Google; Download from plan only asks Google to build zips.
 // @license      MIT
 // @homepageURL  https://github.com/nathanrcast/gphotos-immich-prune
@@ -776,10 +776,13 @@
   async function loadPlan(file) {
     plan = null;
     ui.confirm.disabled = true;
+    ui.confirm.value = '';
+    ui.planOwner.textContent = '';
     const p = JSON.parse(await file.text());
     const t = readTokens();
     const s = await ensureAccount(t);
     if (!p || p.version !== 1 || (p.kind !== undefined && p.kind !== 'trash') || !Array.isArray(p.items) || !p.account || !p.createdMs) throw new Error('not a valid plan.json');
+    if (typeof p.immich?.userId !== 'string' || !p.immich.userId) throw new Error('plan has no Immich owner: it was made by an older CLI and may rest on a partner\'s copy. Update the CLI and run `match` again');
     if (nowMs() - p.createdMs > PLAN_MAX_AGE_MS) throw new Error('plan is older than 7 days; run `match` again');
     if (p.account !== t.account) throw new Error('plan is for a different Google account; refusing');
     plan = p;
@@ -789,6 +792,8 @@
     plan.pending = unknownLast(p.items.filter((i) => !done.has(i.mediaKey)), plan.unsure);
     const unknown = plan.pending.filter((i) => plan.unsure.has(i.mediaKey));
     ui.confirm.disabled = false;
+    ui.planOwner.textContent = `Immich account of this plan: ${immichAccount(p)}. ${borrowed(p)}`;
+    log(ui.planOwner.textContent);
     log(`plan loaded: ${p.items.length} items (${plan.pending.length} not yet processed). First 20 files:`);
     plan.pending.slice(0, 20).forEach((i) => log('  ' + i.fileName));
     if (unknown.length) {
@@ -796,7 +801,17 @@
       unknown.forEach((i) => log('  ' + i.fileName));
     }
     log('Trashing also takes items out of their Google albums. To copy albums to Immich, run "Export albums" first.');
-    log('Type the number of items to trash in the confirm box, then press "Start trash".');
+    log(`Check that ${immichAccount(p)} is the right Immich account, type the number of items to trash in the confirm box, then press "Start trash".`);
+  }
+
+  const immichAccount = (p) => String(p.immich.userName || `user ${p.immich.userId}`);
+  // `owner` names another person whose Immich copy an item rests on.
+  function borrowed(p) {
+    const by = new Map();
+    for (const i of p.items) if (i.owner) by.set(String(i.owner), (by.get(String(i.owner)) || 0) + 1);
+    const n = [...by.values()].reduce((a, b) => a + b, 0);
+    const who = [...by].map(([name, count]) => `${name}: ${count}`).join(', ');
+    return `${n} item(s) rest on another person's copy${n ? ` (${who})` : ''}.`;
   }
 
   // Unknown items may never pass again; kept at the end they cannot fill every "first N" pilot.
@@ -895,7 +910,7 @@
     if (!plan) throw new Error('load a plan first');
     const p = plan; // a file picked during the run must not swap it
     const n = trashTarget();
-    if (String(ui.confirm.value).trim() !== String(n)) throw new Error(`type ${n} in the confirm box to proceed`);
+    if (String(ui.confirm.value).trim() !== String(n)) throw new Error(`type ${n} in the confirm box to proceed (Immich account of this plan: ${immichAccount(p)})`);
     const t = readTokens();
     const s = await ensureAccount(t);
     if (t.account !== p.account) throw new Error('account changed since the plan was loaded');
@@ -1091,6 +1106,7 @@
     tog.onclick = () => { body.style.display = body.style.display === 'none' ? '' : 'none'; };
     head.append(tog);
     ui.year = input('year', 50); ui.from = input('from YYYY-MM-DD', 100); ui.to = input('to YYYY-MM-DD', 100);
+    ui.planOwner = el('div', { style: 'color:#fc9;overflow-wrap:anywhere' });
     ui.status = el('div', { textContent: 'idle', style: 'margin:4px 0;color:#9cf' });
     ui.log = el('textarea', { readOnly: true, style: 'width:100%;height:150px;box-sizing:border-box;background:#111;color:#cfc;font:11px monospace' });
     ui.file = el('input', { type: 'file', accept: '.json' });
@@ -1107,6 +1123,7 @@
         btn('Stop', () => { stopRequested = true; }, false),
         btn('Reset saved progress', () => run(doReset))),
       el('div', { style: 'margin-top:6px' }, 'Trash plan: ', ui.file),
+      ui.planOwner,
       el('div', {}, ui.firstN, ui.confirm, btn('Start trash', () => run(doTrash)), btn('Download log', async () => {
         try { await downloadTrashLog(await storeFor(readTokens().account)); } catch (e) { log(`error: ${e.message}`); }
       }, false)),
