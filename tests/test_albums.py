@@ -114,3 +114,8 @@ class AlbumTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RedCheck(unittest.TestCase):
+    def test_red(self):
+        self.assertEqual(1, 2)
