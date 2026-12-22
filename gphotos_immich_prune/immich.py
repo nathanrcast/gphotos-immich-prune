@@ -21,9 +21,13 @@ def _config():
 
 
 def _post(url, key, body, retries=3):
-    data = json.dumps(body).encode()
+    return _request("POST", url, key, body, retries)
+
+
+def _request(method, url, key, body=None, retries=3, perm="asset.read"):
+    data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(
-        url, data=data, method="POST",
+        url, data=data, method=method,
         headers={"x-api-key": key, "Content-Type": "application/json", "Accept": "application/json"},
     )
     for attempt in range(retries):
@@ -32,7 +36,7 @@ def _post(url, key, body, retries=3):
                 return json.load(resp)
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):
-                raise ImmichError(f"Immich rejected the API key (HTTP {e.code}); it needs asset.read")
+                raise ImmichError(f"Immich rejected the API key (HTTP {e.code}); it needs {perm}")
             if e.code >= 500 and attempt < retries - 1:
                 time.sleep(2 ** attempt)
                 continue

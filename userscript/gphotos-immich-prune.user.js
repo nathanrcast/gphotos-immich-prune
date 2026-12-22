@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         gphotos-immich-prune
 // @namespace    https://github.com/nathanrcast/gphotos-immich-prune
-// @version      0.3.0
+// @version      0.4.0
 // @description  Export a Google Photos inventory, then move Immich-verified items to Google Trash. Trash from plan is the only action that changes Google; Download from plan only asks Google to build zips.
 // @license      MIT
 // @homepageURL  https://github.com/nathanrcast/gphotos-immich-prune
@@ -29,6 +29,7 @@
   const BACKOFF_BASE_MS = 2000;
   const BACKOFF_CAP_MS = 120000;
   const SHARED_MAX_AGE_MS = 3600 * 1000;
+  const ALBUM_RESUME_MS = 24 * 3600 * 1000;
   const DL_POLL_MS = 10000;
   const DL_GIVE_UP_MS = 15 * 60 * 1000;
   const DL_GAP_MS = 30000;
@@ -444,6 +445,79 @@
     log(`export finished: ${recs.length} items in ${years.size} file(s). Compare the count with Google's for that year.`);
   }
 
+  // ---------- album export (read-only) ----------
+  async function doExportAlbums() {
+    const t = readTokens();
+    await ensureAccount(t);
+    let st = await metaGet('albumExport');
+    if (!st || nowMs() - st.startedAt > ALBUM_RESUME_MS) st = { startedAt: nowMs(), albums: null, idx: 0 };
+    if (!st.albums) {
+      const all = await listAll(api.albums);
+      const links = new Set((await listAll(api.links)).map((l) => l.mediaKey));
+      st.albums = all.filter((a) => !a.isShared && !links.has(a.mediaKey));
+      await metaSet('albumExport', st);
+      log(`${all.length} albums, ${st.albums.length} not shared; shared albums are left out`);
+    } else log(`resuming album export at ${st.idx + 1}/${st.albums.length}`);
+    const known = new Map((await idbAll('records')).filter((r) => r.dedupKey).map((r) => [r.dedupKey, r]));
+    for (; st.idx < st.albums.length; st.idx++) {
+      const a = st.albums[st.idx];
+      setStatus(`albums: ${st.idx + 1}/${st.albums.length}`);
+      await metaSet(`albumItems:${a.mediaKey}`, await readAlbum(a, known));
+      await metaSet('albumExport', { ...st, idx: st.idx + 1 });
+    }
+    const albums = [];
+    for (const a of st.albums) {
+      const { items, complete } = await metaGet(`albumItems:${a.mediaKey}`);
+      albums.push({ mediaKey: a.mediaKey, title: a.title || '', isShared: false, itemCount: a.itemCount ?? null, complete, items });
+    }
+    download('google-albums.json', { version: VERSION, tool: 'gphotos-immich-prune', kind: 'albums', account: t.account,
+      exportedAt: new Date().toISOString(), count: albums.length, albums });
+    await metaSet('albumExport', null);
+    const n = albums.reduce((s, a) => s + a.items.length, 0);
+    const unnamed = albums.reduce((s, a) => s + a.items.filter((i) => !i.fileName).length, 0);
+    log(`album export finished: ${albums.length} albums, ${n} items${unnamed ? `; ${unnamed} without a filename, so pass --inventory to the CLI` : ''}`);
+  }
+  async function listAll(fetchPage) {
+    const out = [];
+    let pid = null;
+    do {
+      const p = await fetchPage(pid);
+      out.push(...p.items);
+      if (p.nextPageId && p.nextPageId === pid) throw new Error('Google repeated a page; listing is not advancing');
+      pid = p.nextPageId || null;
+    } while (pid);
+    return out;
+  }
+  async function readAlbum(a, known) {
+    let items, complete = true;
+    try {
+      items = await listAll((pid) => api.albumItems(a.mediaKey, pid, a.authKey)
+        .then((p) => ({ items: (p.raw && p.raw[1] || []).map(parseLibraryItem), nextPageId: p.nextPageId })));
+    } catch (e) {
+      if (!(e instanceof RpcRejected)) throw e;
+      log(`album "${a.title}" could not be read: ${e.message}`);
+      return { items: [], complete: false };
+    }
+    if (typeof a.itemCount === 'number' && items.length < a.itemCount) {
+      complete = false;
+      log(`album "${a.title}": Google says ${a.itemCount} items, read ${items.length}`);
+    }
+    const unnamed = [];
+    for (const i of items) {
+      const r = known.get(i.dedupKey);
+      if (r && r.fileName) Object.assign(i, pick(r), { mediaKey: r.mediaKey });
+      else unnamed.push(i);
+    }
+    for (let i = 0; i < unnamed.length; i += INFO_BATCH) {
+      const chunk = unnamed.slice(i, i + INFO_BATCH);
+      try {
+        const by = new Map((await api.bulkInfo(chunk.map((x) => x.mediaKey))).items.map((x) => [x.mediaKey, x]));
+        chunk.forEach((x) => by.has(x.mediaKey) && Object.assign(x, pick(by.get(x.mediaKey))));
+      } catch (e) { if (!(e instanceof RpcRejected)) throw e; }
+    }
+    return { items, complete };
+  }
+
   // ---------- probe ----------
   function b64Hex(s) {
     try {
@@ -553,6 +627,7 @@
     ui.confirm.disabled = false;
     log(`plan loaded: ${p.items.length} items (${plan.pending.length} not yet processed). First 20 files:`);
     plan.pending.slice(0, 20).forEach((i) => log('  ' + i.fileName));
+    log('Trashing also takes items out of their Google albums. To copy albums to Immich, run "Export albums" first.');
     log('Type the number of items to trash in the confirm box, then press "Start trash".');
   }
 
@@ -771,7 +846,7 @@
     ui.confirm = input('type count to confirm', 120); ui.confirm.disabled = true;
     body.append(
       el('div', {}, 'Scope (blank = all): ', ui.year, ui.from, ui.to),
-      el('div', {}, btn('Probe', () => run(doProbe)), btn('Export', () => run(doExport)),
+      el('div', {}, btn('Probe', () => run(doProbe)), btn('Export', () => run(doExport)), btn('Export albums', () => run(doExportAlbums)),
         btn('Stop', () => { stopRequested = true; }, false),
         btn('Reset saved progress', async () => { if (!busy && confirm('Delete all saved export/trash progress in this browser?')) { for (const s of ['records', 'shared', 'meta', 'trashlog']) await idbClear(s); log('saved progress cleared'); } }, false)),
       el('div', { style: 'margin-top:6px' }, 'Trash plan: ', ui.file),
@@ -781,7 +856,7 @@
       ui.status, ui.log);
     ui.root.append(head, body);
     document.body.append(ui.root);
-    log('ready. Probe and Export are read-only; Download only creates a zip; "Start trash" is the only action that changes Google (moves to Trash).');
+    log('ready. Probe, Export and Export albums are read-only; Download only creates a zip; "Start trash" is the only action that changes Google (moves to Trash).');
   }
 
   buildUI();

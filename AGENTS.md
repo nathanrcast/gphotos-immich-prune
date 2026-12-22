@@ -11,20 +11,22 @@ python3 -m unittest discover -s tests
 node --check userscript/gphotos-immich-prune.user.js
 ```
 
-CLI: `python3 -m gphotos_immich_prune {index,match,missing,report}` (needs `IMMICH_URL`, `IMMICH_API_KEY` for index/match).
+CLI: `python3 -m gphotos_immich_prune {index,match,missing,albums,report}` (needs `IMMICH_URL`, `IMMICH_API_KEY` for index/match/albums).
 
 ## Layout
 
-- `userscript/gphotos-immich-prune.user.js` — single file, no build. Probe / Export / Trash from plan / Download from plan.
-- `gphotos_immich_prune/` — `store.py` (sqlite), `immich.py` (paging), `match.py` (decision rules), `report.py`, `cli.py`.
-- `tests/test_match.py` — the only test file; keep rules and match tiers.
+- `userscript/gphotos-immich-prune.user.js` — single file, no build. Probe / Export / Export albums / Trash from plan / Download from plan.
+- `gphotos_immich_prune/` — `store.py` (sqlite), `immich.py` (paging), `match.py` (decision rules), `albums.py` (album copy), `report.py`, `cli.py`.
+- `tests/test_match.py` — keep rules and match tiers. `tests/test_albums.py` — album targets and matching.
 - `docs/design.md` — approved design. `THIRD_PARTY_NOTICES` — GPTK MIT notice.
 
 ## Invariants
 
 - Default is KEEP. Trash needs a positive match; any unknown (album info, owner, filename, dims, duration) keeps.
 - Never permanent delete, never empty Trash. The only write RPC is `XwAOJf` with action 1 (move to Trash).
-- Read-only everywhere except the userscript's "Start trash". "Download from plan" only requests zips (`yCLA7` token, `dnv2s` poll; ported from GPTK, unverified live) and never calls `XwAOJf`.
+- Read-only everywhere except the userscript's "Start trash" and the CLI's `albums --apply`. "Download from plan" only requests zips (`yCLA7` token, `dnv2s` poll; ported from GPTK, unverified live) and never calls `XwAOJf`.
+- `albums --apply` is additive only: create an album, add assets. Never remove, rename or share, and never fill an existing Immich album that is shared (it would expose private photos). Only non-shared Google albums, for now.
+- `albums.match_item` is looser than `match.decide_one` (accepts degraded and near-date copies). Never use it to decide trash.
 - A download plan lists exactly what Immich lacks, so it must never load as a trash plan: items live under `downloads` (never `items`) with `"kind": "download"`; trash plans carry `"kind": "trash"` and `loadPlan` refuses any other kind.
 - Python stays stdlib-only, Python >= 3.10. The Immich key is never printed or logged.
 - PUBLIC repo: no LAN IPs, private hostnames, filesystem paths, usernames or real filenames in tracked files or commits. Example Immich URL: `http://immich.local:2283`. Run the grep in Review focus before committing.
@@ -39,6 +41,10 @@ CLI: `python3 -m gphotos_immich_prune {index,match,missing,report}` (needs `IMMI
 - Batch info `EWgK9e` first; per-item `fDcn4b` fallback when it returns no fileName.
 
 ## Traps
+
+- Trashed items drop out of Google album listings: export albums before trashing.
+- `Export albums` is untested on a live account; the item layout was checked only against a Probe of a shared album.
+- `album_map` in the sqlite cache links Google albums to Immich ones; without it, re-runs fall back to the title.
 
 - Field positions were ported from GPTK; a live Probe (Dec 2026) confirmed them: timestamp and tzOffset in ms, video duration in ms, ownership via `it[7]`, `sourceCode` filled for owned items, batch info `EWgK9e` carries fileName.
 - Shared-album item mediaKeys differ from library mediaKeys; only the dedupKey matches. Never drop the dedupKey from the shared index or the re-check.

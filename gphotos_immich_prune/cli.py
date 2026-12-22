@@ -4,7 +4,7 @@ import os
 import sys
 from datetime import datetime, timezone
 
-from . import immich, match, report, store
+from . import albums, immich, match, report, store
 
 DEFAULT_DB = os.path.join(".cache", "prune.db")
 
@@ -116,6 +116,32 @@ def cmd_missing(args):
     print(f"plan: {path}  (download plan only: the userscript's \"Download from plan\" reads it; it cannot trash)")
 
 
+def cmd_albums(args):
+    db = _open(args.db)
+    found, account = albums.load(args.albums)
+    if args.inventory:
+        records, inv_account = _load_inventories(args.inventory)
+        if inv_account and account and inv_account != account:
+            raise SystemExit("the inventory and the album export are from different Google accounts")
+        albums.fill_from_inventory(found, records)
+    api = albums.Api()
+    _ensure_index(db, args)
+    plans = albums.build(db, found, api.owned_albums(), args.only, args.exclude)
+    print(albums.write_report(plans, args.out))
+    missing = albums.missing_records(plans)
+    path, _ = report.write_missing(missing, account, {"albums": True}, args.out)
+    print(f"details: {os.path.join(args.out, 'albums.csv')}, album-items.csv")
+    if missing:
+        print(f"{len(missing)} album item(s) are not in Immich: download them with {path}, import, then re-run")
+    if not args.apply:
+        print("dry run: nothing was changed; add --apply to create albums and add photos in Immich")
+        return
+    print("applying to Immich:")
+    failed = albums.apply(db, plans, api)
+    if failed:
+        raise immich.ImmichError(f"{failed} item(s) could not be added; re-run with --refresh-index")
+
+
 def cmd_report(args):
     db = _open(args.db)
     rows = db.execute("SELECT data FROM decisions").fetchall()
@@ -164,6 +190,19 @@ def build_parser():
                    help="re-page Immich automatically when the cached index is older than this (default %(default)s)")
     s.add_argument("--out", default=".", help="output directory (default: current)")
     s.set_defaults(fn=cmd_missing)
+
+    s = sub.add_parser("albums", help="copy non-shared Google albums to Immich (dry run unless --apply)")
+    s.add_argument("albums", nargs="+", help="google-albums.json from the userscript")
+    s.add_argument("--inventory", nargs="+", default=[], metavar="FILE",
+                   help="google-inventory JSON file(s), to fill filenames the album export lacks")
+    s.add_argument("--only", action="append", default=[], metavar="TITLE", help="only this album (repeatable)")
+    s.add_argument("--exclude", action="append", default=[], metavar="TITLE", help="skip this album (repeatable)")
+    s.add_argument("--apply", action="store_true", help="create the albums and add the photos in Immich")
+    s.add_argument("--refresh-index", action="store_true", help="re-page Immich before matching")
+    s.add_argument("--max-index-age", type=float, default=6.0, metavar="HOURS",
+                   help="re-page Immich automatically when the cached index is older than this (default %(default)s)")
+    s.add_argument("--out", default=".", help="output directory (default: current)")
+    s.set_defaults(fn=cmd_albums)
 
     s = sub.add_parser("report", help="re-render summary/report/sample from the last match")
     s.add_argument("--year", type=int)
