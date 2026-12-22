@@ -11,11 +11,16 @@ from . import albums, immich, match, profiles, report, store
 DEFAULT_DB = os.path.join(".cache", "prune.db")
 
 
+_opened = []
+
+
 def _open(path):
     d = os.path.dirname(path)
     if d:
         os.makedirs(d, exist_ok=True)
-    return store.connect(path)
+    db = store.connect(path)
+    _opened.append(db)
+    return db
 
 
 def _parse_date(text, end=False):
@@ -398,4 +403,7 @@ def main(argv=None):
     except (immich.ImmichError, ValueError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
+    finally:
+        while _opened:
+            _opened.pop().close()
     return code or 0

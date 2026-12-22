@@ -61,6 +61,7 @@ class KeepRules(unittest.TestCase):
 class OtherAccounts(unittest.TestCase):
     def index(self, user, *assets):
         db = store.connect()
+        self.addCleanup(db.close)
         for a in assets:
             store.add_asset(db, a)
         if user:
