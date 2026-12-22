@@ -23,14 +23,25 @@ const libraryItem = (who) => [`${who}-key`, [null, 100, 100], TS, `${who}-dedup`
 // Loads the script into its own context. `tab` is what the Google Photos page exposes.
 function load(indexedDB = fakeIndexedDB()) {
   const page = fakeDom();
-  const tab = { account: ALICE, sent: [], onSleep: null, respond: null, confirm: true, asked: [] };
+  // items: what fDcn4b knows by mediaKey; reject: makes Google refuse a call
+  const tab = { account: ALICE, sent: [], onSleep: null, respond: null, reject: null, confirm: true, asked: [], items: {}, signedOut: false };
   let who; // answers belong to whoever signed the request
+  let asked; // payload of the request being answered
   const answers = {
     lcxiM: () => [[libraryItem(who)], null, null],
     Z5xsfc: () => [[], null],
     F2A0H: () => [[], null],
     EWgK9e: () => [[null, [[`${who}-key`, [null, null, null, `${who}.jpg`, null, null, null, null, null, 10]]]]],
-    fDcn4b: () => [[]],
+    fDcn4b: () => {
+      const item = tab.items[asked[0]];
+      if (!item) return [[]];
+      const x = [];
+      x[0] = asked[0]; x[2] = item.fileName; x[11] = item.dedupKey; x[27] = [1];
+      return [x];
+    },
+    XwAOJf: () => [],
+    yCLA7: () => ['token'],
+    dnv2s: () => [[[[null, null, [['photos.zip', 'https://example.com/photos.zip', 1]]]]]],
   };
   const context = {
     console: { log() {}, error() {} },
@@ -38,17 +49,20 @@ function load(indexedDB = fakeIndexedDB()) {
     indexedDB, crypto: webcrypto, TextEncoder, AbortSignal, atob,
     location: { pathname: '/' },
     unsafeWindow: {
-      get WIZ_global_data() { return { SNlM0e: `at:${tab.account}`, FdrFJe: 's', cfb2h: 'b', oPEP7c: tab.account }; },
+      get WIZ_global_data() { return tab.signedOut ? undefined : { SNlM0e: `at:${tab.account}`, FdrFJe: 's', cfb2h: 'b', oPEP7c: tab.account }; },
     },
-    confirm: (msg) => { tab.asked.push(msg); return tab.confirm; },
+    confirm: (msg) => { tab.asked.push(msg); return typeof tab.confirm === 'function' ? tab.confirm(msg) : tab.confirm; },
     setTimeout: (fn) => setImmediate(() => { if (tab.onSleep) tab.onSleep(); fn(); }),
     fetch: async (url, opts) => {
       const body = new URLSearchParams(opts.body);
-      const [[[rpcid]]] = JSON.parse(body.get('f.req'));
-      tab.sent.push({ rpcid, at: body.get('at'), payload: JSON.parse(body.get('f.req'))[0][0][1] });
+      const [[[rpcid, payload]]] = JSON.parse(body.get('f.req'));
+      tab.sent.push({ rpcid, at: body.get('at'), payload });
+      asked = JSON.parse(payload);
       who = body.get('at').slice(3).split('@')[0];
       const status = (tab.respond && tab.respond(rpcid)) || 200;
-      const line = JSON.stringify([['wrb.fr', rpcid, JSON.stringify(answers[rpcid]()), null, null, null]]);
+      const refused = tab.reject && tab.reject(rpcid, asked);
+      const answer = refused ? [null, null, null, [3]] : [JSON.stringify(answers[rpcid]()), null, null, null];
+      const line = JSON.stringify([['wrb.fr', rpcid, ...answer]]);
       return { status, ok: status === 200, text: async () => `)]}'\n\n${line}\n` };
     },
   };
@@ -172,7 +186,7 @@ test('reset is limited to the active account and downloads its trash log first',
   fresh.tab.account = BOB;
   await fresh.press('Reset saved progress');
   assert.deepStrictEqual(indexedDB.dump(OLD), alice);
-  assert.deepStrictEqual(Object.values(indexedDB.dump(nameFor(BOB)).stores), [[], [], [], []]);
+  assert.deepStrictEqual(indexedDB.dump(nameFor(BOB)).stores, { records: [], shared: [], meta: [{ k: 'account', v: BOB }], trashlog: [] });
   assert.deepStrictEqual(fresh.page.downloads.map((d) => d.name), ['trash-log-bob.json']);
   assert.deepStrictEqual(fresh.page.downloads[0].data.entries, [logged('bob-gone')]);
 });
@@ -289,4 +303,197 @@ test('downloads carry the local part of the address and the header shows the acc
   await app.press('Export albums');
   assert.deepStrictEqual(app.page.downloads.map((d) => d.name), [`google-inventory-alice-${YEAR}.json`, 'google-albums-alice.json']);
   assert.doesNotMatch(app.log(), /@example/);
+});
+
+const item = (id) => ({ mediaKey: id, dedupKey: `${id}-dedup`, fileName: `${id}.jpg` });
+const planOf = (ids, inventoryHash = 'h') => ({ ...trashPlan(ALICE), inventoryHash, items: ids.map(item) });
+
+// Loads a plan of the given items, all of which pass the live re-check.
+async function readyToTrash(ids) {
+  const app = load();
+  for (const id of ids) app.tab.items[id] = item(id);
+  await app.loadPlan(planOf(ids, 'A'));
+  app.page.input('type count to confirm').value = String(ids.length);
+  return app;
+}
+const logOf = (app) => app.indexedDB.dump(nameFor(ALICE)).stores.trashlog.map((e) => [e.mediaKey, e.status]);
+const isBatch = (rpcid, payload) => rpcid === 'XwAOJf' && payload[2].length > 1;
+
+test('a rejected batch is retried item by item and logged', async () => {
+  const app = await readyToTrash(['k1', 'k2']);
+  app.tab.reject = isBatch;
+  await app.press('Start trash');
+  assert.deepStrictEqual(logOf(app), [['k1', 'trashed'], ['k2', 'trashed']]);
+});
+
+for (const [name, interrupt, message] of [
+  ['Stop', (app) => app.page.button('Stop').click(), /stopped/],
+  ['an account change', (app) => { app.tab.account = BOB; }, /account in this tab changed/],
+]) {
+  test(`${name} during the per-item fallback still logs what was trashed`, async () => {
+    const app = await readyToTrash(['k1', 'k2', 'k3']);
+    app.tab.reject = isBatch;
+    app.tab.respond = (rpcid) => {
+      // during the first single-item call
+      if (rpcid === 'XwAOJf' && app.tab.sent.filter((c) => c.rpcid === 'XwAOJf').length === 2) interrupt(app);
+    };
+    await app.press('Start trash');
+    assert.match(app.log(), message);
+    assert.deepStrictEqual(logOf(app), [['k1', 'trashed']]);
+    app.tab.account = ALICE;
+    app.page.input('type count to confirm').value = '0';
+    await app.press('Start trash');
+    assert.match(app.log(), /type 2 in the confirm box/);
+  });
+}
+
+test('a write that is aborted fails the job instead of hanging it', { timeout: 5000 }, async () => {
+  const app = await readyToTrash(['k1']);
+  app.indexedDB.failWrites.add('trashlog');
+  await app.press('Start trash');
+  assert.match(app.log(), /error: QuotaExceededError/);
+});
+
+const aliceReset = async (answers) => {
+  const app = load(aliceProgress());
+  const before = app.indexedDB.dump(OLD);
+  app.tab.confirm = (msg) => answers.shift()(app, msg);
+  await app.press('Reset saved progress');
+  return { app, before };
+};
+const yes = () => true;
+
+test('reset keeps everything unless the downloaded log is confirmed', async () => {
+  const { app, before } = await aliceReset([yes, () => false]);
+  assert.deepStrictEqual(app.indexedDB.dump(OLD), before);
+  assert.deepStrictEqual(app.page.downloads.map((d) => d.name), ['trash-log-alice.json']);
+  assert.match(app.tab.asked[1], /1 entries .*trash-log-alice\.json/);
+});
+
+test('reset is refused if the trash log grew after the download', async () => {
+  const { app } = await aliceReset([yes, (a) => {
+    a.indexedDB.add(OLD, 'trashlog', logged('later'));
+    return true;
+  }]);
+  assert.match(app.log(), /trash log grew/);
+  assert.strictEqual(app.indexedDB.dump(OLD).stores.trashlog.length, 2);
+  assert.strictEqual(app.indexedDB.dump(OLD).stores.records.length, 1);
+});
+
+test('the old database keeps its owner after a reset', async () => {
+  const { app } = await aliceReset([yes, yes]);
+  assert.deepStrictEqual(app.indexedDB.dump(OLD).stores.records, []);
+  const reloaded = load(app.indexedDB);
+  await reloaded.export();
+  assert.deepStrictEqual(reloaded.indexedDB.names(), [OLD]);
+});
+
+test('a database owned by another account is neither used nor reset', async () => {
+  const indexedDB = fakeIndexedDB();
+  indexedDB.seed(nameFor(ALICE), 1, {
+    records: { keyPath: 'mediaKey', rows: [record('theirs')] },
+    shared: { keyPath: 'k', rows: [] },
+    meta: { keyPath: 'k', rows: [{ k: 'account', v: BOB }] },
+    trashlog: { keyPath: 'mediaKey', rows: [] },
+  });
+  const before = indexedDB.dump(nameFor(ALICE));
+  const app = load(indexedDB);
+  await app.export();
+  await app.press('Reset saved progress');
+  assert.strictEqual(app.log().match(/belongs to another Google account/g).length, 2);
+  assert.deepStrictEqual(app.tab.sent, []);
+  assert.deepStrictEqual(app.tab.asked, []);
+  assert.deepStrictEqual(indexedDB.dump(nameFor(ALICE)), before);
+});
+
+test('an old database that cannot be opened is not replaced by an empty one', async () => {
+  const indexedDB = aliceProgress();
+  indexedDB.failOpen.add(OLD);
+  const app = load(indexedDB);
+  await app.export();
+  assert.match(app.log(), /error: UnknownError/);
+  assert.deepStrictEqual(app.tab.sent, []);
+  assert.deepStrictEqual(indexedDB.names(), [OLD]);
+  indexedDB.failOpen.clear();
+  await app.export();
+  assert.strictEqual(app.page.downloads.length, 1);
+});
+
+test('without an account id nothing is opened or sent', async () => {
+  const app = load();
+  app.tab.account = null;
+  await app.export();
+  await app.press('Download log');
+  assert.strictEqual(app.log().match(/cannot read the Google account id/g).length, 2);
+  assert.deepStrictEqual(app.tab.sent, []);
+  assert.deepStrictEqual(app.indexedDB.names(), []);
+});
+
+test('Download log without session tokens shows the error', async () => {
+  const app = load();
+  app.tab.signedOut = true;
+  await app.press('Download log');
+  assert.match(app.log(), /error: WIZ_global_data not available/);
+});
+
+test('a second job does not start while one is running', async () => {
+  const app = load();
+  let release;
+  let second = false;
+  const first = app.run(async () => {
+    await new Promise((resolve) => { release = resolve; });
+    await app.api.links(null);
+  });
+  await app.run(async () => { second = true; });
+  assert.strictEqual(second, false);
+  assert.match(app.log(), /already running/);
+  release();
+  await first;
+  assert.strictEqual(app.tab.sent.length, 1);
+});
+
+test('reset is not possible while a job runs', async () => {
+  const app = load(aliceProgress());
+  let release;
+  const job = app.run(() => new Promise((resolve) => { release = resolve; }));
+  const reset = app.page.button('Reset saved progress');
+  assert.strictEqual(reset.disabled, true);
+  await reset.onclick();
+  assert.deepStrictEqual(app.tab.asked, []);
+  release();
+  await job;
+  assert.strictEqual(reset.disabled, false);
+});
+
+test('a trash plan picked during a run does not replace the running one', async () => {
+  const app = await readyToTrash(['k1']);
+  let picked;
+  app.tab.respond = (rpcid) => { if (rpcid === 'fDcn4b') picked = app.loadPlan(planOf(['k1', 'k9'], 'B')); };
+  await app.press('Start trash');
+  await picked;
+  assert.strictEqual(app.page.downloads[0].data.planHash, 'A');
+  app.page.input('type count to confirm').value = '0';
+  await app.press('Start trash');
+  assert.match(app.log(), /type 1 in the confirm box/);
+});
+
+test('a download plan picked during a run does not replace the running one', async () => {
+  const app = load();
+  const first = downloadPlan(ALICE);
+  await app.loadDownloadPlan(first);
+  let picked;
+  app.tab.respond = (rpcid) => { if (rpcid === 'yCLA7') picked = app.loadDownloadPlan({ ...first, createdMs: first.createdMs - 1000 }); };
+  await app.press('Start download');
+  await picked;
+  assert.strictEqual(app.page.downloads[0].data.planCreatedMs, first.createdMs);
+});
+
+test('file names are sanitised', async () => {
+  const app = load();
+  for (const local of ['a.b+tag', 'Alic\u00e9', '\u4f8b\u3048', '']) {
+    app.tab.account = `${local}@example.com`;
+    await app.press('Download log');
+  }
+  assert.deepStrictEqual(app.page.downloads.map((d) => d.name),
+    ['a.b-tag', 'alic', 'account', 'account'].map((n) => `trash-log-${n}.json`));
 });

@@ -266,8 +266,8 @@
       }
       old.close();
     }
-    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(account)));
-    return openNamedDb(`${DB_NAME}:${Array.from(hash.slice(0, 8), (x) => x.toString(16).padStart(2, '0')).join('')}`);
+    const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(account))));
+    return openNamedDb(`${DB_NAME}:${hash.slice(0, 8).map((x) => x.toString(16).padStart(2, '0')).join('')}`);
   }
 
   function makeStore(d, account) {
@@ -282,6 +282,7 @@
         vals.forEach((v) => o.put(v));
         tx.oncomplete = () => res();
         tx.onerror = () => rej(tx.error);
+        tx.onabort = () => rej(tx.error || new Error('saving progress was aborted'));
       }),
       clear: (store) => wrap(os(store, 'readwrite').clear()),
       metaGet: async (k) => { const r = await s.get('meta', k); return r ? r.v : undefined; },
@@ -311,10 +312,20 @@
   }
 
   async function doReset() {
-    const s = await storeFor(pinned);
+    const s = await ensureAccount({ account: pinned });
     if (!confirm(`Delete the saved export/trash progress of ${s.account} in this browser?`)) return;
-    if ((await s.all('trashlog')).length) await downloadTrashLog(s);
+    let saved = 0;
+    if ((await s.all('trashlog')).length) {
+      const file = await downloadTrashLog(s);
+      saved = file.count;
+      if (!confirm(`Trash log with ${saved} entries sent to your downloads as ${file.name}. Check that you have that file: the saved log is deleted next. Cancel keeps everything.`)) {
+        log('reset cancelled; nothing was deleted');
+        return;
+      }
+    }
+    if ((await s.all('trashlog')).length > saved) throw new Error('the trash log grew during the reset; nothing was deleted, press Reset again');
     for (const name of ['records', 'shared', 'meta', 'trashlog']) await s.clear(name);
+    await s.metaSet('account', s.account);
     log('saved progress of this account cleared');
   }
 
@@ -732,24 +743,28 @@
         const batch = todo.slice(i, i + TRASH_BATCH);
         const go = [];
         const entries = [];
-        for (const it of batch) {
-          const why = await recheck(it);
-          if (why) { skipped++; entries.push(logEntry(it, 'skipped', why)); } else go.push(it);
-        }
-        if (go.length) {
-          try {
-            await api.trash(go.map((g) => g.dedupKey));
-            go.forEach((g) => { ok++; entries.push(logEntry(g, 'trashed')); });
-          } catch (e) {
-            if (!(e instanceof RpcRejected)) throw e;
-            for (const g of go) {
-              try { await api.trash([g.dedupKey]); ok++; entries.push(logEntry(g, 'trashed')); }
-              catch (e2) { if (!(e2 instanceof RpcRejected)) throw e2; failed++; entries.push(logEntry(g, 'failed', e2.message)); }
+        try {
+          for (const it of batch) {
+            const why = await recheck(it);
+            if (why) { skipped++; entries.push(logEntry(it, 'skipped', why)); } else go.push(it);
+          }
+          if (go.length) {
+            try {
+              await api.trash(go.map((g) => g.dedupKey));
+              go.forEach((g) => { ok++; entries.push(logEntry(g, 'trashed')); });
+            } catch (e) {
+              if (!(e instanceof RpcRejected)) throw e;
+              for (const g of go) {
+                try { await api.trash([g.dedupKey]); ok++; entries.push(logEntry(g, 'trashed')); }
+                catch (e2) { if (!(e2 instanceof RpcRejected)) throw e2; failed++; entries.push(logEntry(g, 'failed', e2.message)); }
+              }
             }
           }
+        } finally {
+          // also after Stop or an error: what was already trashed must be in the log
+          await s.putMany('trashlog', entries);
+          entries.forEach((e) => processed.add(e.mediaKey));
         }
-        await s.putMany('trashlog', entries);
-        entries.forEach((e) => processed.add(e.mediaKey));
         setStatus(`trash: ${Math.min(i + TRASH_BATCH, todo.length)}/${todo.length} (trashed ${ok}, skipped ${skipped}, failed ${failed})`);
       }
     } finally {
@@ -760,8 +775,11 @@
   }
   const logEntry = (it, status, reason) => ({ mediaKey: it.mediaKey, dedupKey: it.dedupKey, fileName: it.fileName, status, reason: reason || null, at: new Date().toISOString() });
   async function downloadTrashLog(s, p = plan) {
-    download(`trash-log-${fileTag(s.account)}.json`, { version: VERSION, account: s.account,
-      planHash: p && p.account === s.account ? p.inventoryHash : null, entries: await s.all('trashlog') });
+    const name = `trash-log-${fileTag(s.account)}.json`;
+    const entries = await s.all('trashlog');
+    download(name, { version: VERSION, account: s.account,
+      planHash: p && p.account === s.account ? p.inventoryHash : null, entries });
+    return { name, count: entries.length };
   }
 
   // ---------- download from plan (creates Google zips; changes nothing in the library) ----------
@@ -930,7 +948,9 @@
         btn('Stop', () => { stopRequested = true; }, false),
         btn('Reset saved progress', () => run(doReset))),
       el('div', { style: 'margin-top:6px' }, 'Trash plan: ', ui.file),
-      el('div', {}, ui.firstN, ui.confirm, btn('Start trash', () => run(doTrash)), btn('Download log', () => storeFor(readTokens().account).then((s) => downloadTrashLog(s)).catch((e) => log(`error: ${e.message}`)), false)),
+      el('div', {}, ui.firstN, ui.confirm, btn('Start trash', () => run(doTrash)), btn('Download log', async () => {
+        try { await downloadTrashLog(await storeFor(readTokens().account)); } catch (e) { log(`error: ${e.message}`); }
+      }, false)),
       el('div', { style: 'margin-top:6px' }, 'Download plan: ', ui.dlFile),
       el('div', {}, 'zip GB ', ui.zipGB, ui.dlFirstN, btn('Start download', () => run(doDownloadPlan))),
       ui.status, ui.log);

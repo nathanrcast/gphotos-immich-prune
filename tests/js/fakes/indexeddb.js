@@ -32,15 +32,22 @@ function objectStore(data, name, mode) {
   };
 }
 
-function connection(data) {
+function connection(data, failWrites) {
   let closed = false;
   return {
     createObjectStore: (name, opts) => { data.stores.set(name, { keyPath: opts.keyPath, rows: new Map() }); },
     close: () => { closed = true; },
     transaction: (name, mode = 'readonly') => {
       if (closed) throw fail('InvalidStateError', 'connection is closed');
-      const tx = { objectStore: (n) => objectStore(data, n, mode) };
-      later(() => later(() => tx.oncomplete && tx.oncomplete()));
+      // a failing write (full disk) keeps nothing and fires only `abort`
+      const aborts = mode === 'readwrite' && failWrites.has(name);
+      const target = aborts ? structuredClone(data) : data;
+      const tx = { objectStore: (n) => objectStore(target, n, mode) };
+      later(() => later(() => {
+        if (!aborts) return tx.oncomplete && tx.oncomplete();
+        tx.error = fail('QuotaExceededError');
+        if (tx.onabort) tx.onabort();
+      }));
       return tx;
     },
   };
@@ -48,17 +55,22 @@ function connection(data) {
 
 function fakeIndexedDB() {
   const dbs = new Map();
+  const failWrites = new Set(); // store names
+  const failOpen = new Set(); // database names
 
   return {
+    failWrites,
+    failOpen,
     open(name, version) {
       const rq = {};
       later(() => {
+        if (failOpen.has(name)) { rq.error = fail('UnknownError'); return rq.onerror({ preventDefault() {} }); }
         const existing = dbs.get(name);
         const current = existing ? existing.version : 0;
         const target = version === undefined ? current || 1 : version;
         if (target < current) { rq.error = fail('VersionError'); return rq.onerror({ preventDefault() {} }); }
         const data = existing || { version: 0, stores: new Map() };
-        rq.result = connection(data);
+        rq.result = connection(data, failWrites);
         if (target > current) {
           let aborted = false;
           rq.transaction = { abort: () => { aborted = true; } };
@@ -79,6 +91,10 @@ function fakeIndexedDB() {
     names: () => [...dbs.keys()].sort(),
 
     // test helpers
+    add(name, store, row) {
+      const s = dbs.get(name).stores.get(store);
+      s.rows.set(row[s.keyPath], structuredClone(row));
+    },
     seed(name, version, stores) {
       const data = { version, stores: new Map() };
       for (const [store, { keyPath, rows }] of Object.entries(stores)) {
