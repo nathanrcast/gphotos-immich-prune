@@ -37,6 +37,15 @@ def name_key(name):
 
 def connect(path=":memory:"):
     db = sqlite3.connect(path)
+    try:
+        _prepare(db)
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
+def _prepare(db):
     if db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
         # Older rows carry no owner: rebuild the index, keep album_map and decisions.
         db.executescript(f"""
@@ -49,7 +58,6 @@ def connect(path=":memory:"):
         """)
     else:
         db.executescript(SCHEMA)
-    return db
 
 
 def _parse_iso_ms(value):

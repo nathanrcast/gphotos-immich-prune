@@ -36,7 +36,7 @@ Constraint that shapes the design: since 2025-03-31 the official Google Photos L
   - Export record per item: `mediaKey, dedupKey, timestamp, tzOffset, width, height, duration, fileName, size, takesUpSpace, isOwned, isLivePhoto, isOriginalQuality, inSharedAlbum`. Checkpointing and resume via IndexedDB (see Scale).
   - Probe: dumps raw + parsed records for 5 items and one shared album to console; changes nothing. Used to confirm field positions and whether `dedupKey` equals the base64 SHA-1 Immich stores.
 - `gphotos_immich_prune/` (Python ≥3.10, **stdlib only**, `pyproject.toml` console script `gphotos-immich-prune`):
-  - `immich.py` — pages `POST /api/search/metadata` (`withExif`, `withDeleted:false`) into a cached index: `id, originalFileName, checksum, localDateTime, fileCreatedAt, exif dims, fileSizeInByte, isTrashed, isOffline, livePhotoVideoId`. Key from `IMMICH_API_KEY` env (`asset.read` and `user.read`); URL from `IMMICH_URL`. Never printed.
+  - `immich.py` — pages `POST /api/search/metadata` (`withExif`, `withDeleted:false`) into a cached index: `id, originalFileName, checksum, localDateTime, fileCreatedAt, exif dims, fileSizeInByte, isTrashed, isOffline, livePhotoVideoId`. Key from `IMMICH_API_KEY` env (`asset.read` and `user.read`); URL from `IMMICH_URL`. Never printed. With `--profile`, both come from `profiles.ini` instead (see the README).
   - `match.py` — decisions (below). `cli.py` — `index`, `match`, `report` subcommands; `--refresh-index`.
 - `tests/test_match.py` — one focused file of fixture cases for the keep rules and match tiers (deletion tool → data-integrity rigor; nothing broader).
 - `README.md` (setup, the three steps, safety model, GPTK credit), `LICENSE` (MIT), `AGENTS.md`, `CLAUDE.md` (`@AGENTS.md`), `.gitignore` (`CLAUDE.local.md`, `*.json` outputs, `report.csv`, `.cache/`).
@@ -58,6 +58,8 @@ Trash only if an Immich asset matches, is not trashed/offline, and is at least a
 - Shows count + first 20 filenames; requires typing the count to proceed; `--limit`-style "first N only" field for a pilot.
 - Before each batch (≤ 25 items) re-fetches item info and drops any item now in a shared album or not owned.
 - Never calls empty-trash or permanent delete. Log records every trashed key for restore (`XwAOJf` restore path).
+
+Several people: each has a profile and their own index. Another account's copy counts only when the profile names it in `accept_from`; otherwise it is reported as `other_account` and kept (see `extension_plan.md`).
 
 ## Album copy (`albums`)
 
