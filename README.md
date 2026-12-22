@@ -206,7 +206,7 @@ How it behaves:
 
 A profile ties one Google account to one Immich account, so the right key, cache and output folder are picked together. Without `--profile` nothing changes.
 
-Create `profiles.ini` in the folder you run the CLI from (git-ignored), or point at it with `--profiles PATH`:
+Create `profiles.ini` in the folder you run the CLI from, or point at it with `--profiles PATH`. It holds Google addresses, and only a file named `profiles.ini` is git-ignored:
 
 ```ini
 [alice]
@@ -243,7 +243,7 @@ python3 -m gphotos_immich_prune match google-inventory-alice-2015.json --profile
 python3 -m gphotos_immich_prune match google-inventory-bob-2015.json --profile bob       # writes out/bob/
 ```
 
-`profiles check` says for each profile whether the key is set, which Immich user it is, which permissions are missing or unneeded and how old the index is. It exits with status 1 if any profile is unusable, including when two profiles turn out to be the same Immich user.
+`profiles check` says for each profile whether the key is set, which Immich user it is, which permissions are missing or unneeded and how old the index is. It exits with status 1 if any profile is unusable, including when two profiles turn out to be the same Immich user. A damaged or busy cache of a profile that yours neither accepts nor links to doesn't stop your run; it is noted as not compared.
 
 Alice's items are matched against Alice's Immich account. A photo that only Bob's account holds is **kept** and reported as `other_account`. For that, `match` also reads the other profiles' accounts, each with its own key and index; one that can't be read is skipped with a note.
 
@@ -425,8 +425,10 @@ Everything runs locally. The userscript talks only to photos.google.com in your 
 - **Export stops with an auth message** — your session token expired; reload the tab and press Export again (it resumes).
 - **Only the first year file downloaded** — allow multiple downloads for photos.google.com.
 - **`Immich rejected the API key (HTTP 403); it needs …`** — the Immich key needs `asset.read` and `user.read`; `albums` also needs `album.read`, `album.create` and `albumAsset.create`.
-- **`same_immich_as says … are one Immich user, but …`** — the two keys belong to different users. Remove the line, or fix the wrong key and delete the cache it created.
-- **`profiles … are the same Immich user`** — usually a key in the wrong variable. Fix it and delete the cache the message names. If it really is one person with two Google accounts, add [`same_immich_as`](#one-person-two-google-accounts).
+- **`same_immich_as says … are one Immich user, but …`** — the two belong to different users. Remove the line, or fix the wrong key, then run `profiles check`.
+- **`profiles … are the same Immich user`** — usually a key in the wrong variable. Fix it, then run `profiles check`. If it really is one person with two Google accounts, add [`same_immich_as`](#one-person-two-google-accounts).
+- **`this key belongs to another Immich user than the profile's index`** — fix the key. Only if the key is right was the cache bound by a wrong one: delete the file the message names. That also drops that profile's album links and stored decisions.
+- **`the cache of profile … can't be read`** — another run may be using it; wait and retry. A damaged file has to be deleted, which drops that profile's album links and stored decisions.
 - **`Immich answered with a redirect`** — set the URL to the address the server ends up at (often the `https://` one).
 - **Everything is `unmatched`** — compare a known photo in the Probe file and Immich: filename, dimensions and time should agree. A wrong timezone shows as a whole-hour offset; please open an issue with the (redacted) Probe output.
 - **Lots of `near_miss`** — usually Immich copies that came from Google downloads with EXIF stripped; see `--date-tolerance`.

@@ -28,7 +28,9 @@ Rules for several accounts, as `match.py` has them:
 - A trash from an accepted account is that account's decision (`tier`, `immichId`, `note`) with `owner` set.
 - An `other_account` row is a keep that carries the other account's `owner`, `tier` and `immichId`; its note is `<label>'s account holds a good copy; it counts only if accept_from names <label>`.
 - `many_to_one` groups by (Immich user id of the owner, `immichId`). Two labels with one user are one owner. The server is left out on purpose: one server can have two addresses. An `other` without a user id counts under its label.
-- `many_to_one` and `only_quota` change only `decision`, `reason` and `note`; `owner`, `tier` and `immichId` stay.
+- `many_to_one` counts only rows that are still `trash` at that point. `only_quota` runs after it and touches only `trash` rows.
+- Both change only `decision`, `reason` and `note`; `owner`, `tier` and `immichId` stay.
+- The step order per item and the five reasons that reach another account: [GX-03 task 6](GX-03-cli-profiles.md).
 
 ## Tasks
 1. Turn every case in `tests/test_match.py`, and the `others` cases from GX-03, into JSON vectors: records, assets, options, others, expected decisions. Python and JS tests both read them.
