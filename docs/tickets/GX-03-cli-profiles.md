@@ -34,6 +34,7 @@
 8. Other accounts are read through their own profile, key and index, with the same age limit. An **accepted** account whose index can't be refreshed is an error. A non-accepted one is skipped with a notice.
 9. `Decision`, `report.csv` and plan items gain `owner`; plan items also gain `immichId`.
 10. `missing` treats an accepted account's copy as present and a non-accepted one as missing. `albums` uses the person's own assets only.
+11. Refuse HTTP redirects in `immich._request`: `urllib` resends `x-api-key` to the new address, even on another host (confirmed in the GX-01 review). Tell the user to set the URL to the final address.
 
 ## Guards
 - inventory account ≠ profile account
@@ -41,6 +42,7 @@
 - policy keeps never reach step 3
 - non-accepted copy never becomes trash
 - accepted account with a stale, unreachable index → error
+- a redirect is refused before the key is sent on
 
 ## Acceptance
 - [ ] Copy only in Bob's account: `other_account` without the opt-in, trash with `owner=bob` with it.
