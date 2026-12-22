@@ -22,13 +22,15 @@ client(account, { onLog, shouldStop }) → { library, albums, albumItems, links,
 3. For every call: read tokens, compare the account with `expectAccount`, then send. Return status, text and account. **Tokens never leave the relay.** Accept messages only from this extension (`sender.id`).
 4. Port `rpc` and `backoff`: serial queue, 350–750 ms jitter, exponential on 429/5xx and network errors, `RpcRejected` codes. The queue is global, so two accounts never run in parallel.
 5. Auth failure: reload the tab once, wait for `hello`, compare the account again, resume. A second failure within five minutes pauses the job.
-6. `pacer-worker.js` runs the timers, so hidden tabs don't stall or rush.
-7. `google-parse.js`: port the parsers. Required fields are checked, and an unexpected shape throws `ShapeError` naming the operation and position, **without** the content. Optional fields become `null`, never a default that could allow trash.
+6. `trash` follows the rules GX-22 set for the userscript: the caller saves the items as `unknown` before the send; after a network error, timeout, 5xx, unreadable reply or an unclear error code the outcome is unknown, and nothing is sent again without a re-check. Only codes 3, 5, 7, 9 and 16 mean "not done" (unverified live). Check `shouldStop` right before the send, so Stop pressed during the wait or the log write sends nothing more; the userscript still sends that one call.
+7. `pacer-worker.js` runs the timers, so hidden tabs don't stall or rush.
+8. `google-parse.js`: port the parsers. Required fields are checked, and an unexpected shape throws `ShapeError` naming the operation and position, **without** the content. Optional fields become `null`, never a default that could allow trash.
 
 ## Guards
 - account compared before every send, including after a reload
 - `trash` batch limit and fixed action
 - unknown operation or foreign sender rejected
+- Stop checked right before a `trash` send
 - `ShapeError` instead of `undefined` for: `dedupKey`, `mediaKey`, `isShared`, `itemExt` albums and source code
 
 ## Acceptance
