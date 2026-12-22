@@ -10,7 +10,7 @@ Plan: [`../extension_plan.md`](../extension_plan.md). Process and review: [`../w
 | [GX-01](GX-01-bind-index-to-owner.md) | Bind the Immich index to its owner | M | H | PR #6 | TODO |
 | [GX-02](GX-02-userscript-per-account-state.md) | Userscript: separate saved state per Google account | M | H | PR #6 | TODO |
 | [GX-03](GX-03-cli-profiles.md) | CLI profiles and `accept_from` | M | H | 01 | TODO |
-| [GX-04](GX-04-ci.md) | CI and PR template | S | – | – | IN REVIEW |
+| [GX-04](GX-04-ci.md) | CI and PR template | S | – | – | DONE |
 | **Wave 1** | **Go/no-go** | | | | |
 | [GX-05](GX-05-skeleton-and-spike.md) | Skeleton and two-account spike [HUMAN] | M | – | 01, 02 | TODO |
 | **Wave 2** | **Core modules** | | | | |

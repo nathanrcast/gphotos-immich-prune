@@ -1,6 +1,6 @@
 # GX-04: CI and PR template
 
-**Status:** IN REVIEW · **Wave:** 0 · **Depends on:** – · **Size:** S · **Risk:** –
+**Status:** DONE · **Wave:** 0 · **Depends on:** – · **Size:** S · **Risk:** –
 
 ## Goal
 Every PR runs the gate, and every PR body carries the review checklist.
@@ -15,7 +15,7 @@ Every PR runs the gate, and every PR body carries the review checklist.
 4. Leave commented steps for `tests/parity.py` (GX-06), and for `web-ext lint` on `extension/` (GX-05). `web-ext` is a CI-only tool, not a repo dependency.
 
 ## Acceptance
-- [ ] Green on a no-op PR; red when a unit test is broken on purpose (link the run).
+- [x] Green on a no-op PR; red when a unit test is broken on purpose (link the run).
 
 ## Do not
 Put leak-guard patterns in the public workflow. The local hook covers that.

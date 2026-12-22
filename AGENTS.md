@@ -4,11 +4,12 @@ Trash Google Photos items that Immich provably already has. Browser userscript (
 
 ## Commands
 
-The gate (run both before every commit):
+The gate (run all before every commit):
 
 ```
 python3 -m unittest discover -s tests
 node --check userscript/gphotos-immich-prune.user.js
+node --test "tests/js/**/*.test.js"
 ```
 
 CI (`.github/workflows/ci.yml`) runs the gate on every PR and on pushes to `main`.
@@ -61,4 +62,4 @@ CLI: `python3 -m gphotos_immich_prune {index,match,missing,albums,report}` (need
 
 - Every path in `match.decide_one` that can return `trash`; each must have a test.
 - Trash path in the userscript: re-check, 25-item cap, typed-count confirm, plan age/account checks.
-- Leaks: `grep -rnE '192[.]168|anathema[s]it|[/]mnt[/]nas|[/]home[/]' --exclude-dir=.git .` must be empty.
+- Leaks: `git grep --untracked -nE '192[.]168|anathema[s]it|[/]mnt[/]nas|[/]home[/]'` must be empty (skips gitignored files, works in worktrees).

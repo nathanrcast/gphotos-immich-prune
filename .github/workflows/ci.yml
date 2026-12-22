@@ -29,6 +29,6 @@ jobs:
       - run: node --check userscript/gphotos-immich-prune.user.js
       - run: node --test "tests/js/**/*.test.js"
       # GX-06
-      # - run: python3 tests/parity.py
+      # - run: python3 tests/parity.py --seed 1 --count 20000
       # GX-05 (web-ext is a CI-only tool, not a repo dependency)
       # - run: npx --yes web-ext@10.10.0 lint --source-dir extension
