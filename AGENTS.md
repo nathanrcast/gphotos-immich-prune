@@ -14,19 +14,22 @@ node --test "tests/js/**/*.test.js"
 
 CI (`.github/workflows/ci.yml`) runs the gate on every PR and on pushes to `main`.
 
-CLI: `python3 -m gphotos_immich_prune {index,match,missing,albums,report}` (needs `IMMICH_URL`, `IMMICH_API_KEY` for index/match/albums).
+CLI: `python3 -m gphotos_immich_prune {index,match,missing,albums,report,profiles check}` (needs `IMMICH_URL`, `IMMICH_API_KEY` for index/match/albums, or `--profile` and that profile's key variable).
 
 ## Layout
 
 - `userscript/gphotos-immich-prune.user.js` — single file, no build. Probe / Export / Export albums / Trash from plan / Download from plan.
-- `gphotos_immich_prune/` — `store.py` (sqlite), `immich.py` (paging), `match.py` (decision rules), `albums.py` (album copy), `report.py`, `cli.py`.
-- `tests/test_match.py` — keep rules and match tiers. `tests/test_albums.py` — album targets and matching. `tests/test_index_owner.py` — index ownership, binding and cache upgrade.
+- `gphotos_immich_prune/` — `store.py` (sqlite), `immich.py` (paging), `match.py` (decision rules), `albums.py` (album copy), `profiles.py` (`profiles.ini`, `profiles check`), `report.py`, `cli.py`.
+- `tests/test_match.py` — keep rules and match tiers. `tests/test_albums.py` — album targets and matching. `tests/test_index_owner.py` — index ownership, binding and cache upgrade. `tests/test_profiles.py` — profiles, `accept_from`, key isolation and redirects.
 - `docs/design.md` — approved design. `THIRD_PARTY_NOTICES` — GPTK MIT notice.
 
 ## Invariants
 
 - Default is KEEP. Trash needs a positive match; any unknown (album info, owner, filename, dims, duration) keeps.
-- Index binding: no match against an index whose server or user differs from the current `IMMICH_URL` / key. If `/api/users/me` can't be read, refuse; never guess. Only one of the two variables set is an error; with neither, a fresh index is reused offline and its owner printed. Lookups run inside one read transaction that re-checks the binding (`cli._reading`).
+- Index binding: no match against an index whose server or user differs from the current `IMMICH_URL` / key. If `/api/users/me` can't be read, refuse; never guess. Only one of the two variables set is an error; with neither, a fresh index is reused offline and its owner printed. Lookups run inside one read transaction per index that re-checks the binding (`cli._reading_all`).
+- Profiles: a profile's URL and key only ever travel together (never `IMMICH_URL` / `IMMICH_API_KEY`), its index stays with the Immich user of its first refresh, and `--db` can't redirect it. Messages never repeat a `profiles.ini` value that could be a pasted key.
+- Another account's copy counts only through `accept_from`, only after the person's own index gave one of `match.OTHER_ACCOUNT_REASONS`, so policy keeps never reach it. A non-accepted copy is at most `other_account` (keep).
+- HTTP redirects are refused (`immich._OPENER`): `urllib` would resend `x-api-key` to the new address.
 - Own assets only: an asset not owned by the indexed user (partner sharing, or no `ownerId`) never enters the index.
 - Never permanent delete, never empty Trash. The only write RPC is `XwAOJf` with action 1 (move to Trash).
 - Read-only everywhere except the userscript's "Start trash" and the CLI's `albums --apply`. "Download from plan" only requests zips (`yCLA7` token, `dnv2s` poll; ported from GPTK, unverified live) and never calls `XwAOJf`.

@@ -17,6 +17,7 @@ It also works the other way: it can list everything Google has that Immich doesn
 - [Walkthrough](#walkthrough)
 - [Download what only Google has](#download-what-only-google-has)
 - [Copy albums to Immich](#copy-albums-to-immich)
+- [Several people: profiles](#several-people-profiles)
 - [Large libraries: year by year](#large-libraries-year-by-year)
 - [Matching rules](#matching-rules)
 - [Output files](#output-files)
@@ -195,6 +196,63 @@ How it behaves:
 - **Not copied:** album descriptions, covers, text and custom order. Untitled albums are skipped.
 - If the export log says items have no filename, add `--inventory google-inventory-*.json`.
 
+## Several people: profiles
+
+A profile ties one Google account to one Immich account, so the right key, cache and output folder are picked together. Without `--profile` nothing changes.
+
+Create `profiles.ini` in the folder you run the CLI from (git-ignored), or point at it with `--profiles PATH`:
+
+```ini
+[alice]
+google = alice@example.com
+immich_url = http://immich.local:2283
+key_env = IMMICH_API_KEY_ALICE
+
+[bob]
+google = bob@example.com
+immich_url = http://immich.local:2283
+key_env = IMMICH_API_KEY_BOB
+```
+
+| Field | Meaning |
+|---|---|
+| `google` | The Google account of the inventory and album export. Anything else is refused. No two profiles may share one. |
+| `immich_url` | That person's Immich server. Use the final address: redirects are not followed. |
+| `key_env` | The **name** of the environment variable holding their Immich key, never the key itself. Profiles sharing a variable must share a server. |
+| `accept_from` | Optional, comma-separated profile names whose copies also count. Empty by default. |
+
+A profile name may use letters, digits, `-` and `_` (up to 32).
+
+### Walkthrough: Alice and Bob
+
+Each person creates their own key with the permissions above. Then:
+
+```bash
+export IMMICH_API_KEY_ALICE=...
+export IMMICH_API_KEY_BOB=...
+
+python3 -m gphotos_immich_prune profiles check
+python3 -m gphotos_immich_prune match alice/google-inventory-2015.json --profile alice   # writes out/alice/
+python3 -m gphotos_immich_prune match bob/google-inventory-2015.json --profile bob       # writes out/bob/
+```
+
+`profiles check` says for each profile whether the key is set, which Immich user it is, which permissions are missing or unneeded and how old the index is. It exits with status 1 if any profile is unusable.
+
+Alice's items are matched against Alice's Immich account. A photo that only Bob's account holds is **kept** and reported as `other_account`. For that, `match` also reads the other profiles' accounts, each with its own key and index; one that can't be read is skipped with a note.
+
+If Alice decides that Bob's copy is enough (say he uploaded the whole holiday for both of them), she adds `accept_from = bob` to her section. Those items then go into her plan with `owner` = `bob`, and `match` warns how many there are per person.
+
+> **This can leave Alice without her own copy.** After trashing, those photos exist for her only as long as Bob keeps them, and only if she can see them in Immich.
+
+With `accept_from`, Bob's account must be readable: if his index is out of date and can't be refreshed, the run stops. `missing` also counts an accepted account's copy as present, so it is not in Alice's download plan. `albums` only ever adds her own assets.
+
+### How profiles behave
+
+- The cache is `.cache/<name>/prune.db` and output goes to `out/<name>/` (`--out` changes it), both relative to the current folder. `--db` can't be combined with `--profile`.
+- The first refresh pins the cache to that Immich user. If the key later belongs to another user, the run stops; fix the key or use a new profile name. A new server address for the same user just re-pages.
+- `IMMICH_URL` and `IMMICH_API_KEY` are not used with `--profile`; if set, a note says they were ignored.
+- If a profile's key variable is unset, only that profile's own fresh cache is reused, marked `offline: not checked against a key`. This also applies to an accepted account.
+
 ## Large libraries, year by year
 
 Libraries going back 15+ years with tens of thousands of items work best one year at a time:
@@ -212,7 +270,7 @@ for each year:  Export year → match --year → read summary + sample → pilot
 
 ## Matching rules
 
-The default for every item is **keep**. Only assets owned by the user of your API key count: Immich also returns the assets of partners shown in your timeline, and those are skipped. An item is marked *trash* only if **all** hold:
+The default for every item is **keep**. Only assets owned by the user of your API key count (plus accounts you name in [`accept_from`](#several-people-profiles)): Immich also returns the assets of partners shown in your timeline, and those are skipped. An item is marked *trash* only if **all** hold:
 
 1. It is owned by you and is in no shared album or shared link (and that information was fetched successfully).
 2. An Immich asset that is not trashed or offline has:
@@ -243,6 +301,7 @@ Keep reasons in the report:
 | `duration_mismatch` | Video length differs. |
 | `live_photo_no_video` | Immich has the still but not the motion part. |
 | `many_to_one` | Several Google items match one Immich asset — ambiguous. |
+| `other_account` | Only another [profile](#several-people-profiles)'s account holds a good copy, and yours doesn't accept it. The note names the account. |
 | `only_quota_free` / `only_quota_unknown` | Excluded by `--only-quota`. |
 
 ## Output files
@@ -253,9 +312,9 @@ Keep reasons in the report:
 | `google-inventory-<scope>.json` | userscript | One record per item: keys, timestamp, tz offset, dimensions, duration, filename, size, quality, ownership, shared flag. |
 | `.cache/prune.db` | CLI | SQLite cache of Immich assets and the last match. |
 | `summary.txt` | CLI | Per-year table of decisions and GB freed. |
-| `report.csv` | CLI | `year, decision, reason, tier, file_name, media_key, dedup_key, size, takes_up_space, immich_id, note` for every item. |
+| `report.csv` | CLI | `year, decision, reason, tier, file_name, media_key, dedup_key, size, takes_up_space, immich_id, owner, note` for every item. `owner` is empty for your own account, otherwise the profile whose copy the row refers to. |
 | `sample.csv` | CLI | Same columns, 25 random trash rows per year. |
-| `plan.json` | CLI | Items to trash (`"kind": "trash"`), account id, Immich user id and name, scope, inventory hash, creation time. |
+| `plan.json` | CLI | Items to trash (`"kind": "trash"`), account id, Immich user id and name, scope, inventory hash, creation time; each item has `owner` and `immichId`. |
 | `trash-log.json` | userscript | Every item moved to Trash, with timestamps and skip reasons. |
 | `download-plan.json` | CLI `missing` | Items Immich lacks, under `downloads` (`"kind": "download"`), and the Immich user id and name. |
 | `missing.csv` | CLI `missing` | Missing items and bytes per month. |
@@ -291,14 +350,17 @@ albums GOOGLE-ALBUMS.json      copy non-shared albums to Immich (dry run unless 
     --refresh-index / --max-index-age HOURS   as for match
     --out DIR                  output directory (default: .)
 report [--year YYYY] [--out DIR]   re-render outputs from the last match
+profiles check                 check each profile's key, user, permissions and index
 ```
 
-`--db` defaults to `.cache/prune.db`. `index` and `albums` need `IMMICH_URL` and `IMMICH_API_KEY`. So do `match` and `missing` whenever they have to re-page Immich, which is when the cache is empty, older than `--max-index-age`, made by an earlier version, or `--refresh-index` is given. Set both or neither: with only one, the run stops. When both are set, `match`, `missing` and `albums` check that the cache belongs to that server and key user, and re-page if not. Surrounding whitespace is ignored; `IMMICH_URL` must not contain a user name or password. If another run changes the same `--db` while one is matching, one of them stops with an error.
+Every command also takes `--profile NAME` and `--profiles PATH` (see [profiles](#several-people-profiles)).
+
+Without `--profile`, `--db` defaults to `.cache/prune.db`. `index` and `albums` need `IMMICH_URL` and `IMMICH_API_KEY`. So do `match` and `missing` whenever they have to re-page Immich, which is when the cache is empty, older than `--max-index-age`, made by an earlier version, or `--refresh-index` is given. Set both or neither: with only one, the run stops. When both are set, `match`, `missing` and `albums` check that the cache belongs to that server and key user, and re-page if not. Surrounding whitespace is ignored; `IMMICH_URL` must not contain a user name or password, and must be the final address: redirects are refused, because following one would send the API key on. If another run changes the same `--db` while one is matching, one of them stops with an error.
 
 ## Safety model
 
 - **Default keep.** Every unknown — missing album info, owner, filename, dimensions or duration — keeps the item.
-- **Your own Immich copy only.** A partner's asset, or one with no owner, never counts. A cache built for another Immich user or server is not reused, and a key whose user can't be read stops the run. The exception is offline use: with `IMMICH_URL` and `IMMICH_API_KEY` both unset, `match` and `missing` reuse a fresh cache without checking it against a key. Read the owner it prints (also at the top of `summary.txt`) before trashing.
+- **Your own Immich copy only**, unless a profile names others in `accept_from`. A partner's asset, or one with no owner, never counts. A cache built for another Immich user or server is not reused, and a key whose user can't be read stops the run. The exception is offline use: with `IMMICH_URL` and `IMMICH_API_KEY` both unset, `match` and `missing` reuse a fresh cache without checking it against a key. Read the owner it prints (also at the top of `summary.txt`) before trashing.
 - **One write call to Google.** The only modifying request is "move to Trash". On the Immich side, only `albums --apply` writes, and it only adds. The tool never empties Trash and never deletes permanently.
 - **Typed confirmation and a pilot field** before any trash run.
 - **Live re-check** of each batch against the current state of your library.
@@ -321,6 +383,7 @@ Everything runs locally. The userscript talks only to photos.google.com in your 
 - **Export stops with an auth message** — your session token expired; reload the tab and press Export again (it resumes).
 - **Only the first year file downloaded** — allow multiple downloads for photos.google.com.
 - **`Immich rejected the API key (HTTP 403); it needs …`** — the Immich key needs `asset.read` and `user.read`; `albums` also needs `album.read`, `album.create` and `albumAsset.create`.
+- **`Immich answered with a redirect`** — set the URL to the address the server ends up at (often the `https://` one).
 - **Everything is `unmatched`** — compare a known photo in `probe.json` and Immich: filename, dimensions and time should agree. A wrong timezone shows as a whole-hour offset; please open an issue with the (redacted) Probe output.
 - **Lots of `near_miss`** — usually Immich copies that came from Google downloads with EXIF stripped; see `--date-tolerance`.
 - **`saved progress belongs to another Google account`** — you switched accounts in the same browser. Download `trash-log.json` if you need it, press **Reset saved progress**, then export again.

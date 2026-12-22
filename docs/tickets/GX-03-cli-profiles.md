@@ -1,6 +1,6 @@
 # GX-03: CLI profiles and `accept_from`
 
-**Status:** TODO · **Wave:** 0 · **Depends on:** GX-01 · **Size:** M · **Risk:** H
+**Status:** IN REVIEW · **Wave:** 0 · **Depends on:** GX-01 · **Size:** M · **Risk:** H
 
 ## Goal
 `--profile alice` selects the right Google account, Immich account, cache and output folder together, and a person can opt in to accept copies held in named family accounts.
