@@ -1,3 +1,4 @@
+import http.client
 import json
 import os
 import time
@@ -14,7 +15,15 @@ class ImmichError(Exception):
 
 
 def env_config():
-    return os.environ.get("IMMICH_URL", "").rstrip("/"), os.environ.get("IMMICH_API_KEY", "")
+    """(url, key) from the environment. Errors never repeat the values: they can hold secrets."""
+    url = os.environ.get("IMMICH_URL", "").strip().rstrip("/")
+    key = os.environ.get("IMMICH_API_KEY", "").strip()
+    if "@" in url:
+        raise ImmichError("IMMICH_URL must not contain a user name or password")
+    for name, value in (("IMMICH_URL", url), ("IMMICH_API_KEY", key)):
+        if not all(" " <= c <= "~" for c in value):
+            raise ImmichError(f"{name} contains control or non-ASCII characters")
+    return url, key
 
 
 def _config():
@@ -50,6 +59,9 @@ def _request(method, url, key, body=None, retries=3, perm="asset.read"):
                 time.sleep(2 ** attempt)
                 continue
             raise ImmichError(f"cannot reach Immich: {e.reason}")
+        except (ValueError, http.client.HTTPException):
+            # Their messages can quote a header value, which is the key.
+            raise ImmichError("bad request or response talking to Immich; check IMMICH_URL and IMMICH_API_KEY") from None
     raise ImmichError("unreachable")
 
 

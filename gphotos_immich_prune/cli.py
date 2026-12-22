@@ -1,6 +1,8 @@
 import argparse
+import contextlib
 import json
 import os
+import sqlite3
 import sys
 from datetime import datetime, timezone
 
@@ -50,11 +52,16 @@ def _owner_label(db):
 
 
 def _ensure_index(db, args):
+    """Refresh or reuse the cache; return the (server, user id, indexed_at) that was verified."""
     indexed_at = store.get_meta(db, "immich_indexed_at")
     built_for = (store.get_meta(db, "immich_server"), store.get_meta(db, "immich_user_id"))
     url, key = immich.env_config()
+    if bool(url) != bool(key):
+        missing = "IMMICH_API_KEY" if url else "IMMICH_URL"
+        raise immich.ImmichError(f"{missing} is not set; set both IMMICH_URL and IMMICH_API_KEY, "
+                                 "or neither to reuse a fresh index offline")
     # A refused or failed user lookup ends the run; it never falls back to the cache.
-    current = (immich.normalise_url(url), immich.whoami(url, key)[0]) if url and key else None
+    current = (immich.normalise_url(url), immich.whoami(url, key)[0]) if url else None
     if args.refresh_index:
         why = "forced by --refresh-index"
     elif store.immich_count(db) == 0:
@@ -73,9 +80,23 @@ def _ensure_index(db, args):
         indexed_at = store.get_meta(db, "immich_indexed_at")
         print(f"Immich index refreshed ({why}); indexed at {indexed_at}, {_owner_label(db)}")
     else:
-        print(f"Immich index reused: indexed at {indexed_at}, {immich.index_age_hours(indexed_at):.1f} h old, "
+        offline = "" if current else " (offline: not checked against a key)"
+        print(f"Immich index reused{offline}: indexed at {indexed_at}, {immich.index_age_hours(indexed_at):.1f} h old, "
               f"{_owner_label(db)}")
-    return indexed_at
+    return (*(current or built_for), indexed_at)
+
+
+@contextlib.contextmanager
+def _reading(db, verified):
+    """One read transaction over the verified index, so no other run can swap it between lookups."""
+    db.execute("BEGIN")
+    try:
+        now = tuple(store.get_meta(db, k) for k in ("immich_server", "immich_user_id", "immich_indexed_at"))
+        if now != verified:
+            raise immich.ImmichError("another run changed the index while this one was using it; run again")
+        yield store.index_owner(db)
+    finally:
+        db.rollback()
 
 
 def _scope_filter(records, args):
@@ -96,35 +117,40 @@ def _scope_filter(records, args):
 
 def cmd_match(args):
     db = _open(args.db)
-    indexed_at = _ensure_index(db, args)
+    verified = _ensure_index(db, args)
     records, account = _load_inventories(args.inventory)
     records, scope = _scope_filter(records, args)
     opts = match.Options(
         date_tolerance_ms=match.parse_tolerance(args.date_tolerance) if args.date_tolerance else 0,
         exact_checksum=args.exact_checksum, only_quota=args.only_quota,
     )
-    decisions = match.decide(db, records, opts)
+    with _reading(db, verified) as owner:
+        decisions = match.decide(db, records, opts)
+        label, count = _owner_label(db), store.immich_count(db)
     db.execute("DELETE FROM decisions")
     for d in decisions:
         db.execute("INSERT OR REPLACE INTO decisions VALUES (?,?,?)", (d.media_key, d.year, json.dumps(d.as_dict())))
+    store.set_meta(db, "decisions_owner", label)
     db.commit()
     os.makedirs(args.out, exist_ok=True)
-    header = f"Immich assets: {store.immich_count(db)} (indexed {indexed_at})  Google items: {len(records)}  (dry run: nothing was changed)\n"
+    header = (f"Immich index owner: {label}\n"
+              f"Immich assets: {count} (indexed {verified[2]})  Google items: {len(records)}  (dry run: nothing was changed)\n")
     print(report.write_outputs(decisions, args.out, header))
-    path = report.write_plan(decisions, records, account, scope, args.out, store.index_owner(db))
+    path = report.write_plan(decisions, records, account, scope, args.out, owner)
     print(f"plan: {path}  (load it in the userscript to trash; review report.csv and sample.csv first)")
 
 
 def cmd_missing(args):
     db = _open(args.db)
-    _ensure_index(db, args)
+    verified = _ensure_index(db, args)
     records, account = _load_inventories(args.inventory)
     records, scope = _scope_filter(records, args)
     if not args.include_not_owned:
         records = [r for r in records if r.get("isOwned") is True]
-    missing = [r for r in records if not match.in_immich(db, r)]
+    with _reading(db, verified) as owner:
+        missing = [r for r in records if not match.in_immich(db, r)]
     os.makedirs(args.out, exist_ok=True)
-    path, text = report.write_missing(missing, account, scope, args.out, store.index_owner(db))
+    path, text = report.write_missing(missing, account, scope, args.out, owner)
     print(f"Google items in scope: {len(records)}  missing from Immich: {len(missing)}")
     print(text)
     print(f"plan: {path}  (download plan only: the userscript's \"Download from plan\" reads it; it cannot trash)")
@@ -139,11 +165,13 @@ def cmd_albums(args):
             raise SystemExit("the inventory and the album export are from different Google accounts")
         albums.fill_from_inventory(found, records)
     api = albums.Api()
-    _ensure_index(db, args)
-    plans = albums.build(db, found, api.owned_albums(), args.only, args.exclude)
+    verified = _ensure_index(db, args)
+    existing = api.owned_albums()
+    with _reading(db, verified) as owner:
+        plans = albums.build(db, found, existing, args.only, args.exclude)
     print(albums.write_report(plans, args.out))
     missing = albums.missing_records(plans)
-    path, _ = report.write_missing(missing, account, {"albums": True}, args.out, store.index_owner(db))
+    path, _ = report.write_missing(missing, account, {"albums": True}, args.out, owner)
     print(f"details: {os.path.join(args.out, 'albums.csv')}, album-items.csv")
     if missing:
         print(f"{len(missing)} album item(s) are not in Immich: download them with {path}, import, then re-run")
@@ -164,7 +192,13 @@ def cmd_report(args):
     decisions = [match.Decision(**json.loads(r[0])) for r in rows]
     if args.year:
         decisions = [d for d in decisions if d.year == args.year]
-    print(report.write_outputs(decisions, args.out))
+    owner = store.get_meta(db, "decisions_owner")
+    if owner:
+        header = f"Immich index owner: {owner}\n"
+    else:
+        header = ("Immich index owner: not recorded (decisions from an earlier version, which may rest on a "
+                  "partner's copy); re-run `match`\n")
+    print(report.write_outputs(decisions, args.out, header))
 
 
 def build_parser():
@@ -229,6 +263,11 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
         args.fn(args)
+    except sqlite3.Error as e:
+        if "locked" in str(e):
+            e = "it is locked by another run; wait for that to finish, then run again"
+        print(f"error: cache database: {e}", file=sys.stderr)
+        return 1
     except (immich.ImmichError, ValueError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

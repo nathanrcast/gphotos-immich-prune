@@ -104,7 +104,7 @@ class AlbumTests(unittest.TestCase):
             db.commit()
             api = FakeApi()
             argv = ["--db", dbp, "albums", src, "--out", d]
-            with mock.patch.object(albums, "Api", lambda: api), mock.patch.object(cli, "_ensure_index"), \
+            with mock.patch.object(albums, "Api", lambda: api), mock.patch.object(cli, "_ensure_index", return_value=(None, None, None)), \
                     mock.patch("builtins.print"):
                 self.assertEqual(cli.main(argv), 0)
                 self.assertEqual(api.albums, [])
