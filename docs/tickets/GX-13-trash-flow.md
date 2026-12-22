@@ -15,7 +15,7 @@ Move reviewed items to Google Trash for one person, with every check of the user
 4. **Pilot:** the first run for a person is capped at 10.
 5. **Typed count**, next to the person's name and Google address.
 6. **Per batch, at most 25:** the userscript's `recheck` (key, name, owner, shared albums), then `getAsset` for the matched Immich asset. It must exist, not be trashed or offline, belong to the expected user, and have the indexed checksum. For an accepted copy, use that person's key; if the key isn't available, skip the item.
-7. **Log** every item as trashed, skipped with a reason, or unknown, **before** the next batch.
+7. **Log** every item. Items are saved as `unknown` **before** the send (GX-22, GX-08), and end as trashed, skipped with a reason, or unknown, before the next batch.
 
 ## Guards
 Each check in 1, 2, 5 and 6; the pilot cap; shared-album items never in a plan.

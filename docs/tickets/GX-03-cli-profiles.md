@@ -23,8 +23,8 @@
 
    `key_env` is the **name** of an environment variable. A value that is not a valid variable name is an error that doesn't echo it, in case someone pastes the key itself.
 2. Reject on load: two profiles with the same `google`, an unknown name in `accept_from`, a profile that accepts itself, a missing field.
-3. `--profile NAME` on every subcommand: cache `.cache/<name>/prune.db` next to the profiles file, default output `out/<name>/` in the working directory. Refuse an inventory or album export whose account isn't the profile's (case-insensitive). The cache records the account of the first accepted export and refuses another one (use a new profile name).
-4. A profile's index is bound at its first refresh. If the key later resolves to another Immich user, **refuse**; don't rebuild. Two profiles that resolve to one Immich user without being in one `same_immich_as` group are refused before binding, as are profiles of one group that resolve to different users; `profiles check` reports both.
+3. `--profile NAME` on every subcommand: cache `.cache/<name>/prune.db` next to the profiles file, default output `out/<name>/` in the working directory. Refuse an inventory or album export whose account isn't the profile's (case-insensitive). The cache records the account of the first accepted export and refuses another one (use a new profile name). Without `--profile`, `match`, `missing` and `albums` refuse an export whose account `./profiles.ini` lists, naming the profile, and refuse a `profiles.ini` that can't be parsed. README: a cache used without profiles can be copied to `.cache/<name>/` to keep its album links.
+4. A profile's index is bound at its first refresh. If the key later resolves to another Immich user, **refuse**; don't rebuild. Two profiles that resolve to one Immich user without being in one `same_immich_as` group are refused before binding, as are profiles of one group that resolve to different users; `profiles check` reports both. While the profile is unbound, `match`, `missing`, `albums` and `index` compare with every key that is set; an unreachable server is noted, and an unreadable cache of a profile whose user is then unknown is an error.
 5. `profiles check`: per profile, whether the key is set, the Immich user name, missing and unneeded permissions (`GET /api/api-keys/me`), index age. Exit 1 if any profile is unusable.
 6. `match.decide(db, records, opts, others=())`, where each `other` has a label, a db and `accepted`. Per item, exactly:
    1. `own = decide_one(db, rec, opts)`. If it is trash, done.
@@ -49,11 +49,13 @@
 - non-accepted copy never becomes trash
 - accepted account with a stale, unreachable index → error
 - a redirect is refused before the key is sent on
+- first use compares with every set key, and an unreadable cache can't hide a wrong one
+- an export of a listed account without `--profile` is refused
 
 ## Acceptance
 - [ ] Copy only in Bob's account: `other_account` without the opt-in, trash with `owner=bob` with it.
 - [ ] A shared or not-owned item stays kept even when an accepted account has a perfect copy.
-- [ ] Without `--profile`, results equal GX-01's.
+- [ ] Without `--profile`, results equal GX-01's, unless `./profiles.ini` lists the export's account.
 - [ ] No key value appears in any output, error or file.
 
 ## Do not

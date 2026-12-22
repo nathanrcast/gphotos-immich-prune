@@ -204,7 +204,7 @@ How it behaves:
 
 ## Several people: profiles
 
-A profile ties one Google account to one Immich account, so the right key, cache and output folder are picked together. Without `--profile` nothing changes.
+A profile ties one Google account to one Immich account, so the right key, cache and output folder are picked together. Without `--profile` the commands work as before, with one exception: when `profiles.ini` in the current folder lists the Google account of an inventory or album export, `match`, `missing` and `albums` refuse and name the profile to use, so a forgotten `--profile` can't match Bob's photos against Alice's library. A `profiles.ini` there that can't be parsed stops them too.
 
 Create `profiles.ini` in the folder you run the CLI from, or point at it with `--profiles PATH`. It holds Google addresses, and only a file named `profiles.ini` is git-ignored:
 
@@ -243,7 +243,18 @@ python3 -m gphotos_immich_prune match google-inventory-alice-2015.json --profile
 python3 -m gphotos_immich_prune match google-inventory-bob-2015.json --profile bob       # writes out/bob/
 ```
 
-`profiles check` says for each profile whether the key is set, which Immich user it is, which permissions are missing or unneeded and how old the index is. It exits with status 1 if any profile is unusable, including when two profiles turn out to be the same Immich user. A damaged or busy cache of a profile that yours neither accepts nor links to doesn't stop your run; it is noted as not compared.
+`profiles check` says for each profile whether the key is set, which Immich user it is, which permissions are missing or unneeded and how old the index is. It exits with status 1 if any profile is unusable, including when two profiles turn out to be the same Immich user.
+
+### Keeping your album links
+
+If you already used the tool without profiles, `.cache/prune.db` holds which Immich album each Google album was copied to. **Before your first `--profile` run**, copy it into the profile of the person whose cache it was, and nobody else's:
+
+```bash
+mkdir -p .cache/alice
+cp .cache/prune.db .cache/alice/prune.db    # next to profiles.ini; only if that cache was Alice's
+```
+
+The copy stays bound to the Immich user it was built for: with another user's key the run stops.
 
 Alice's items are matched against Alice's Immich account. A photo that only Bob's account holds is **kept** and reported as `other_account`. For that, `match` also reads the other profiles' accounts, each with its own key and index; one that can't be read is skipped with a note.
 
@@ -270,7 +281,22 @@ key_env = IMMICH_API_KEY_ALICE
 same_immich_as = alice
 ```
 
-Without that line, `match`, `missing`, `albums` and `index` stop before using either account. Links add up: with three or more Google accounts, a chain works, and so does every profile naming the same one. The line has to be true: if linked profiles turn out to be different Immich users, the same commands stop and `profiles check` reports it.
+Without that line, `match`, `missing`, `albums` and `index` stop as soon as they can see it (below), before binding or writing anything. Links add up: with three or more Google accounts, a chain works, and so does every profile naming the same one. The line has to be true: if linked profiles turn out to be different Immich users, the same commands stop and `profiles check` reports it.
+
+### When a shared Immich user is noticed
+
+A command can only compare with the keys it reads and with the users that other profiles' caches are bound to.
+
+| Situation | Profiles whose key is read, if set |
+|---|---|
+| Your profile isn't bound yet (for `missing`, also an account it accepts) | all of them, for `match`, `missing`, `albums` and `index` |
+| Afterwards, `match` | all of them |
+| Afterwards, `missing` | yours and the accepted ones |
+| Afterwards, `albums` and `index` | yours only |
+
+- A profile with neither a key set nor a cache can't be compared. Set everyone's keys for the first run, or run `profiles check`.
+- If another profile's server can't be asked during that first run, a note names it and the run carries on.
+- A damaged or busy cache of a profile that yours neither accepts nor links to is noted as not compared. It stops the run while your profile isn't bound and that profile's key can't say who it is, because the cache is then the only way to catch a wrong key.
 
 ### How profiles behave
 
@@ -383,7 +409,7 @@ profiles check                 check each profile's key, user, permissions and i
 
 Every command also takes `--profile NAME` and `--profiles PATH` (see [profiles](#several-people-profiles)).
 
-Without `--profile`, `--db` defaults to `.cache/prune.db`. `index` and `albums` need `IMMICH_URL` and `IMMICH_API_KEY`. So do `match` and `missing` whenever they have to re-page Immich, which is when the cache is empty, older than `--max-index-age`, made by an earlier version, or `--refresh-index` is given. Set both or neither: with only one, the run stops. When both are set, `match`, `missing` and `albums` check that the cache belongs to that server and key user, and re-page if not. Surrounding whitespace is ignored; `IMMICH_URL` must not contain a user name or password, and must be the final address: redirects are refused, because following one would send the API key on. If another run changes the same `--db` while one is matching, one of them stops with an error.
+Without `--profile`, `match`, `missing` and `albums` refuse an export of an account listed in `./profiles.ini`, and `--db` defaults to `.cache/prune.db`. `index` and `albums` need `IMMICH_URL` and `IMMICH_API_KEY`. So do `match` and `missing` whenever they have to re-page Immich, which is when the cache is empty, older than `--max-index-age`, made by an earlier version, or `--refresh-index` is given. Set both or neither: with only one, the run stops. When both are set, `match`, `missing` and `albums` check that the cache belongs to that server and key user, and re-page if not. Surrounding whitespace is ignored; `IMMICH_URL` must not contain a user name or password, and must be the final address: redirects are refused, because following one would send the API key on. If another run changes the same `--db` while one is matching, one of them stops with an error.
 
 ## Safety model
 
@@ -427,6 +453,7 @@ Everything runs locally. The userscript talks only to photos.google.com in your 
 - **`Immich rejected the API key (HTTP 403); it needs …`** — the Immich key needs `asset.read` and `user.read`; `albums` also needs `album.read`, `album.create` and `albumAsset.create`.
 - **`same_immich_as says … are one Immich user, but …`** — the two belong to different users. Remove the line, or fix the wrong key, then run `profiles check`.
 - **`profiles … are the same Immich user`** — usually a key in the wrong variable. Fix it, then run `profiles check`. If it really is one person with two Google accounts, add [`same_immich_as`](#one-person-two-google-accounts).
+- **`profiles.ini lists the Google account of …`** — add `--profile NAME`, as the message says.
 - **`this key belongs to another Immich user than the profile's index`** — fix the key. Only if the key is right was the cache bound by a wrong one: delete the file the message names. That also drops that profile's album links and stored decisions.
 - **`the cache of profile … can't be read`** — another run may be using it; wait and retry. A damaged file has to be deleted, which drops that profile's album links and stored decisions.
 - **`Immich answered with a redirect`** — set the URL to the address the server ends up at (often the `https://` one).
