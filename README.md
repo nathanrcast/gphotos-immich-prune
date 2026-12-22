@@ -61,7 +61,7 @@ So the Google side uses the same internal `batchexecute` calls that the Google P
 
 - A desktop browser with **Tampermonkey** or **Violentmonkey**.
 - **Python 3.10+** (standard library only — no packages to install).
-- An **Immich** server you can reach from the machine running the CLI, and an API key with only the **`asset.read`** permission ([copying albums](#copy-albums-to-immich) needs three more). Tested with Immich v4 (cursor paging); older servers fall back to page numbers.
+- An **Immich** server you can reach from the machine running the CLI, and an API key with only the **`asset.read`** and **`user.read`** permissions ([copying albums](#copy-albums-to-immich) needs three more). Tested with Immich v4 (cursor paging); older servers fall back to page numbers.
 - Your photos already in Immich (via the mobile app, an external library, Takeout import, `immich-go`, etc.). Anything Immich doesn't have is simply kept.
 
 ## Install
@@ -84,7 +84,7 @@ python3 -m gphotos_immich_prune --help        # run from the checkout
 # or: pip install .   →   gphotos-immich-prune --help
 ```
 
-**Immich API key** — Immich → Account Settings → API Keys → New key, grant only `asset.read` (plus the ones listed under [Copy albums to Immich](#copy-albums-to-immich) if you use it). Then:
+**Immich API key** — Immich → Account Settings → API Keys → New key, grant only `asset.read` and `user.read` (plus the ones listed under [Copy albums to Immich](#copy-albums-to-immich) if you use it). Then:
 
 ```bash
 export IMMICH_URL=http://immich.local:2283
@@ -123,7 +123,7 @@ python3 -m gphotos_immich_prune match google-inventory-2015.json --year 2015 --o
 
 If your goal is freeing Google storage, add `--only-quota`: uploads from before June 2021 usually don't count toward your quota, so trashing them frees nothing (see [Large libraries](#large-libraries-year-by-year)). Add `--exact-checksum` once Probe has shown that `dedupKey` matches Immich's SHA-1.
 
-The first run pages every Immich asset into `.cache/prune.db` (it re-pages automatically when the cache is older than `--max-index-age` hours, default 6; `--refresh-index` forces it). Then read:
+The first run pages your Immich assets into `.cache/prune.db`. It re-pages automatically when the cache is older than `--max-index-age` hours (default 6) or was built for a different Immich user or server than the current `IMMICH_URL` and `IMMICH_API_KEY`; `--refresh-index` forces it. With those variables unset, a cache that is still fresh is used offline, and the CLI prints whose it is. A cache made by an earlier version is rebuilt once. Then read:
 
 - `out/2015/summary.txt` — per-year counts: trash, each keep reason, and GB freed;
 - `out/2015/sample.csv` — 25 random *trash* rows per year: open a few in Immich and Google and check they really are the same photo;
@@ -169,7 +169,7 @@ Recreates your **non-shared** Google albums in Immich, whether or not the photos
 **Do this before trashing.** Trashing a photo also takes it out of its Google albums, so an export made afterwards no longer lists it. Photos you restore from Google Trash should return to their albums.
 
 1. In the overlay, press **Export albums** (read-only; the scope fields don't apply). It downloads `google-albums.json`, and resumes after Stop or a reload.
-2. Give the Immich key `asset.read`, `album.read`, `album.create` and `albumAsset.create`. A dry run needs only the first two.
+2. Give the Immich key `asset.read`, `user.read`, `album.read`, `album.create` and `albumAsset.create`. A dry run needs only the first three.
 3. Dry run, then read the table, `albums.csv` and `album-items.csv`:
 
    ```bash
@@ -210,7 +210,7 @@ for each year:  Export year → match --year → read summary + sample → pilot
 
 ## Matching rules
 
-The default for every item is **keep**. An item is marked *trash* only if **all** hold:
+The default for every item is **keep**. Only assets owned by the user of your API key count: Immich also returns the assets of partners shown in your timeline, and those are skipped. An item is marked *trash* only if **all** hold:
 
 1. It is owned by you and is in no shared album or shared link (and that information was fetched successfully).
 2. An Immich asset that is not trashed or offline has:
@@ -253,9 +253,9 @@ Keep reasons in the report:
 | `summary.txt` | CLI | Per-year table of decisions and GB freed. |
 | `report.csv` | CLI | `year, decision, reason, tier, file_name, media_key, dedup_key, size, takes_up_space, immich_id, note` for every item. |
 | `sample.csv` | CLI | Same columns, 25 random trash rows per year. |
-| `plan.json` | CLI | Items to trash (`"kind": "trash"`), account id, scope, inventory hash, creation time. |
+| `plan.json` | CLI | Items to trash (`"kind": "trash"`), account id, Immich user id and name, scope, inventory hash, creation time. |
 | `trash-log.json` | userscript | Every item moved to Trash, with timestamps and skip reasons. |
-| `download-plan.json` | CLI `missing` | Items Immich lacks, under `downloads` (`"kind": "download"`). |
+| `download-plan.json` | CLI `missing` | Items Immich lacks, under `downloads` (`"kind": "download"`), and the Immich user id and name. |
 | `missing.csv` | CLI `missing` | Missing items and bytes per month. |
 | `google-albums.json` | userscript | Non-shared albums and their items. |
 | `albums.csv` / `album-items.csv` | CLI `albums` | Planned action per album / match status per item. |
@@ -268,7 +268,7 @@ All of these contain your filenames and are git-ignored.
 ```
 python3 -m gphotos_immich_prune [--db PATH] COMMAND ...
 
-index                          page all Immich assets into the cache
+index                          page your own Immich assets into the cache
 match INVENTORY.json [...]     dry run: write summary.txt, report.csv, sample.csv, plan.json
     --year YYYY | --from YYYY-MM-DD --to YYYY-MM-DD
     --date-tolerance 1d        opt in: accept near-miss dates within the gap (s/m/h/d)
@@ -291,11 +291,12 @@ albums GOOGLE-ALBUMS.json      copy non-shared albums to Immich (dry run unless 
 report [--year YYYY] [--out DIR]   re-render outputs from the last match
 ```
 
-`--db` defaults to `.cache/prune.db`. `index` and `albums` need `IMMICH_URL` and `IMMICH_API_KEY`. So do `match` and `missing` whenever they have to re-page Immich, which is when the cache is empty, older than `--max-index-age`, or `--refresh-index` is given.
+`--db` defaults to `.cache/prune.db`. `index` and `albums` need `IMMICH_URL` and `IMMICH_API_KEY`. So do `match` and `missing` whenever they have to re-page Immich, which is when the cache is empty, older than `--max-index-age`, made by an earlier version, or `--refresh-index` is given. When both are set, `match`, `missing` and `albums` check that the cache belongs to that server and key user, and re-page if not.
 
 ## Safety model
 
 - **Default keep.** Every unknown — missing album info, owner, filename, dimensions or duration — keeps the item.
+- **Your own Immich copy only.** A partner's asset, or one with no owner, never counts. A cache built for another Immich user or server is not reused, and a key whose user can't be read stops the run.
 - **One write call to Google.** The only modifying request is "move to Trash". On the Immich side, only `albums --apply` writes, and it only adds. The tool never empties Trash and never deletes permanently.
 - **Typed confirmation and a pilot field** before any trash run.
 - **Live re-check** of each batch against the current state of your library.
@@ -317,7 +318,7 @@ Everything runs locally. The userscript talks only to photos.google.com in your 
 - **No overlay on photos.google.com** — check the userscript is enabled for the site and reload.
 - **Export stops with an auth message** — your session token expired; reload the tab and press Export again (it resumes).
 - **Only the first year file downloaded** — allow multiple downloads for photos.google.com.
-- **`403 Missing required permission: asset.read`** — the Immich key needs `asset.read`; `albums` also needs `album.read`, `album.create` and `albumAsset.create`.
+- **`Immich rejected the API key (HTTP 403); it needs …`** — the Immich key needs `asset.read` and `user.read`; `albums` also needs `album.read`, `album.create` and `albumAsset.create`.
 - **Everything is `unmatched`** — compare a known photo in `probe.json` and Immich: filename, dimensions and time should agree. A wrong timezone shows as a whole-hour offset; please open an issue with the (redacted) Probe output.
 - **Lots of `near_miss`** — usually Immich copies that came from Google downloads with EXIF stripped; see `--date-tolerance`.
 - **`saved progress belongs to another Google account`** — you switched accounts in the same browser. Download `trash-log.json` if you need it, press **Reset saved progress**, then export again.

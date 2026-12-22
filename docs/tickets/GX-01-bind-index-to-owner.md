@@ -1,6 +1,6 @@
 # GX-01: Bind the Immich index to its owner
 
-**Status:** TODO · **Wave:** 0 · **Depends on:** PR #6 merged · **Size:** M · **Risk:** H
+**Status:** IN REVIEW · **Wave:** 0 · **Depends on:** PR #6 merged · **Size:** M · **Risk:** H
 
 ## Goal
 The CLI only ever matches against assets owned by the Immich user whose key built the index, and never reuses an index that belongs to someone else.
