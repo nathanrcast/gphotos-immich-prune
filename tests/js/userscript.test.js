@@ -945,6 +945,12 @@ test('a refused plan clears the one loaded before, and its owner line', async ()
   assert.match(app.log(), /load a plan first/);
 });
 
+test('the trash call moves to Trash, with exactly the checked items', async () => {
+  const app = await readyToTrash(['k1', 'k2']);
+  await app.press('Start trash');
+  assert.deepStrictEqual(sends(app).map((c) => JSON.parse(c.payload)), [[null, 1, ['k1-dedup', 'k2-dedup'], 3]]);
+});
+
 test('a count typed for one plan does not confirm the next', async () => {
   const app = await readyToTrash(['k1']);
   app.tab.items.k2 = item('k2');

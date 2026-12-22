@@ -1,6 +1,6 @@
 # GX-23: Userscript — refuse plans without a verified Immich owner
 
-**Status:** IN REVIEW · **Wave:** 0 · **Depends on:** GX-01, GX-22 · **Size:** S · **Risk:** H
+**Status:** DONE · **Wave:** 0 · **Depends on:** GX-01, GX-22 · **Size:** S · **Risk:** H
 
 ## Goal
 The userscript never trashes from a plan that wasn't checked against a known Immich user, and every rule that protects a photo right before the trash call has a test.
@@ -23,11 +23,12 @@ Found in the end-of-wave review, reproduced with stubs:
 ## Guards
 - plan without `immich.userId` refused
 - each rule listed in task 4
+- the trash call uses action 1 (move to Trash) and lists exactly the checked items
 
 ## Acceptance
-- [ ] A plan from the CLI before GX-01 is refused; one from the current CLI loads.
-- [ ] Each rule in task 4, removed on its own, fails a test.
-- [ ] Download plans load as before.
+- [x] A plan from the CLI before GX-01 is refused; one from the current CLI loads.
+- [x] Each rule in task 4, removed on its own, fails a test.
+- [x] Download plans load as before.
 
 ## Do not
 Change the re-check rules, what gets trashed, batch size, pacing or payloads. If a test shows that a rule is wrong, stop and report it.
