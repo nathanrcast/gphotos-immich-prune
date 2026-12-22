@@ -4,11 +4,12 @@ Trash Google Photos items that Immich provably already has. Browser userscript (
 
 ## Commands
 
-The gate (run both before every commit):
+The gate (run all three before every commit):
 
 ```
 python3 -m unittest discover -s tests
 node --check userscript/gphotos-immich-prune.user.js
+node --test "tests/js/**/*.test.js"
 ```
 
 CLI: `python3 -m gphotos_immich_prune {index,match,missing,albums,report}` (needs `IMMICH_URL`, `IMMICH_API_KEY` for index/match/albums).
@@ -17,7 +18,7 @@ CLI: `python3 -m gphotos_immich_prune {index,match,missing,albums,report}` (need
 
 - `userscript/gphotos-immich-prune.user.js` — single file, no build. Probe / Export / Export albums / Trash from plan / Download from plan.
 - `gphotos_immich_prune/` — `store.py` (sqlite), `immich.py` (paging), `match.py` (decision rules), `albums.py` (album copy), `report.py`, `cli.py`.
-- `tests/test_match.py` — keep rules and match tiers. `tests/test_albums.py` — album targets and matching.
+- `tests/test_match.py` — keep rules and match tiers. `tests/test_albums.py` — album targets and matching. `tests/js/` — userscript in `node:vm` with fake IndexedDB and DOM (`fakes/`), no npm packages.
 - `docs/design.md` — approved design. `THIRD_PARTY_NOTICES` — GPTK MIT notice.
 
 ## Invariants
@@ -28,6 +29,9 @@ CLI: `python3 -m gphotos_immich_prune {index,match,missing,albums,report}` (need
 - `albums --apply` is additive only: create an album, add assets. Never remove, rename or share, and never fill an existing Immich album that is shared (it would expose private photos). Only non-shared Google albums, for now.
 - `albums.match_item` is looser than `match.decide_one` (accepts degraded and near-date copies). Never use it to decide trash.
 - A download plan lists exactly what Immich lacks, so it must never load as a trash plan: items live under `downloads` (never `items`) with `"kind": "download"`; trash plans carry `"kind": "trash"` and `loadPlan` refuses any other kind.
+- Account pinning: no Google call is sent when the tab's account differs from the one the job started with.
+- Userscript state is one IndexedDB per Google account. A job keeps the store it opened; records are never moved or copied between databases. The v0.4 database (`gphotos-immich-prune`) is used only for the account in its `meta.account`, and is never upgraded.
+- The shipped userscript has no test hook; the test appends its own.
 - Python stays stdlib-only, Python >= 3.10. The Immich key is never printed or logged.
 - PUBLIC repo: no LAN IPs, private hostnames, filesystem paths, usernames or real filenames in tracked files or commits. Example Immich URL: `http://immich.local:2283`. Run the grep in Review focus before committing.
 

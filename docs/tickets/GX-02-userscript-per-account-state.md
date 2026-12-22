@@ -1,6 +1,6 @@
 # GX-02: Userscript — separate saved state per Google account
 
-**Status:** TODO · **Wave:** 0 · **Depends on:** PR #6 merged · **Size:** M · **Risk:** H
+**Status:** IN REVIEW · **Wave:** 0 · **Depends on:** PR #6 merged · **Size:** M · **Risk:** H
 
 ## Goal
 Two Google accounts in one browser (`/u/0`, `/u/1`) each keep their own progress and trash log, and a run stops if the account changes under it.
