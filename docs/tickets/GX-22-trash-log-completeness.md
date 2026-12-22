@@ -1,6 +1,6 @@
 # GX-22: Userscript — the trash log never loses an entry
 
-**Status:** TODO · **Wave:** 0 · **Depends on:** GX-02 · **Size:** S · **Risk:** H
+**Status:** IN REVIEW · **Wave:** 0 · **Depends on:** GX-02 · **Size:** S · **Risk:** H
 
 ## Goal
 Every item the script may have moved to Trash appears in the trash log, whatever goes wrong. The log is the only record of what to restore.
@@ -17,7 +17,8 @@ Found in the GX-02 review, reproduced with fakes or in a headless browser:
 
 ## Tasks
 1. When a trash call ends without a clear answer (network error, timeout, 5xx, unreadable reply), log its items as `unknown` before anything else happens. `RpcRejected` is a clear answer.
-2. Before a trash call is sent again, by the automatic retry or a later run, re-check the items. An item that is no longer in the library counts as `trashed` with the reason "confirmed after a lost reply". If that can't be told apart from another state, it stays `unknown`. `unknown` never counts as done when a plan is loaded.
+2. Before a trash call is sent again, by the automatic retry or a later run, re-check the items. One that does not pass stays `unknown` and is not sent. `unknown` never counts as done when a plan is loaded.
+   - Not done here: counting an item that left the library as `trashed` ("confirmed after a lost reply"). What `fDcn4b` returns for a trashed item has never been observed, so nothing can prove it yet. Needs a live look first.
 3. A `trashed` entry is never replaced by `skipped`, `failed` or `unknown`. Read and write in one transaction.
 4. If the log can't be saved: keep the original error visible, say "N items were trashed but not logged", offer those entries as a download at once, and stop the run.
 5. Reset uses one transaction over all stores: abort if the log grew, clear, write `account` back.

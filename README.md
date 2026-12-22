@@ -6,7 +6,7 @@ Free up Google Photos storage after moving your library to [Immich](https://immi
 
 It also works the other way: it can list everything Google has that Immich doesn't, and have Google build zips of those items so you can backfill Immich before you prune. And it can copy your non-shared Google albums to Immich.
 
-> **Status: alpha (userscript v0.5).** The matcher is tested, and the export, match and trash flow has run against a real library of about 40,000 items. The browser side talks to undocumented Google Photos endpoints, and the zip download is newer and less proven. Album copying is new and has not yet run on a real account. Run **Probe** first, pilot with 10 items (or 1 zip), and keep your Immich backups healthy. Reports from Probe runs are welcome as issues (strip your filenames first).
+> **Status: alpha (userscript v0.6).** The matcher is tested, and the export, match and trash flow has run against a real library of about 40,000 items. The browser side talks to undocumented Google Photos endpoints, and the zip download is newer and less proven. Album copying is new and has not yet run on a real account. Run **Probe** first, pilot with 10 items (or 1 zip), and keep your Immich backups healthy. Reports from Probe runs are welcome as issues (strip your filenames first).
 
 ## Contents
 
@@ -150,7 +150,7 @@ total  1842   1512        12        103            61        154      7.84     0
 4. Check those items in Google Photos → Trash and confirm your shared albums are intact.
 5. Clear the pilot field and run the rest of the plan.
 
-Each batch (at most 25) is re-checked live first; anything now in a shared album, not owned, renamed or with a changed key is skipped. A `trash-log-alice.json` with every trashed key is downloaded (also via **Download log**). Plans older than 7 days, or made for a different Google account, are refused — re-export and re-match instead.
+Each batch (at most 25) is re-checked live first; anything now in a shared album, not owned, renamed or with a changed key is skipped. A `trash-log-alice.json` with every trashed key is downloaded (also via **Download log**). A run that stops early downloads nothing, but what it did is saved: use **Download log**. Plans older than 7 days, or made for a different Google account, are refused — re-export and re-match instead.
 
 ### Several Google accounts in one browser
 
@@ -308,6 +308,7 @@ report [--year YYYY] [--out DIR]   re-render outputs from the last match
 - **One write call to Google.** The only modifying request is "move to Trash". On the Immich side, only `albums --apply` writes, and it only adds. The tool never empties Trash and never deletes permanently.
 - **Typed confirmation and a pilot field** before any trash run.
 - **Live re-check** of each batch against the current state of your library.
+- **The log comes first.** Items are saved as `unknown` before a trash call is sent, and are only sent again after a fresh re-check. If the log can't be saved, the run stops and downloads the entries it could not save.
 - **Plan expiry and account check** — stale or foreign plans are refused.
 - **Trash and download plans can't be swapped.** A download plan lists exactly what Immich *doesn't* have, so it keeps its items under `downloads`, not `items`, with `"kind": "download"`. The trash loader refuses it.
 - **Fresh Immich data.** `match` re-reads Immich when its cache is older than 6 hours (`--max-index-age`), so a plan is never built on old Immich data. Use `--refresh-index` if you deleted from Immich in the last few hours.
@@ -315,7 +316,18 @@ report [--year YYYY] [--out DIR]   re-render outputs from the last match
 
 ## Undoing a trash run
 
-Everything trashed sits in **Google Photos → Trash** for 60 days; select and **Restore**. `trash-log-<name>.json` lists exactly what was moved and when, so you can find it. Storage is only released once Trash is emptied or the items expire.
+Everything trashed sits in **Google Photos → Trash** for 60 days; select and **Restore**. `trash-log-<name>.json` lists what was moved and when, so you can find it. Storage is only released once Trash is emptied or the items expire.
+
+Each entry has a `status`:
+
+| `status` | Meaning |
+|---|---|
+| `trashed` | Google confirmed the move. It is never overwritten by another status. |
+| `skipped` | Failed the live re-check, so it was not sent. |
+| `failed` | Google rejected the call for this item. |
+| `unknown` | A trash call was sent and no clear answer came back (lost reply, timeout, server error, closed tab). **The item may be in Trash.** |
+
+For `unknown` items, look in **Google Photos → Trash** and restore anything you want back. They do not count as done: load the plan again and each one is listed, re-checked and, only if it still passes as a normal library item, sent again. One that does not pass stays `unknown`, even if it is in Trash: the tool does not yet read the Trash to confirm it.
 
 ## Privacy
 
@@ -324,6 +336,8 @@ Everything runs locally. The userscript talks only to photos.google.com in your 
 ## Troubleshooting
 
 - **No overlay on photos.google.com** — check the userscript is enabled for the site and reload.
+- **Items are `unknown`** — see [Undoing a trash run](#undoing-a-trash-run): look in Google Photos → Trash, then load the plan again if you want them retried.
+- **`could not save the trash log`** — usually the disk or the browser's storage is full. Keep the downloaded `trash-log-unsaved-<name>.json` (if there is one) together with a **Download log**, free some space, reload and load the plan again.
 - **Export stops with an auth message** — your session token expired; reload the tab and press Export again (it resumes).
 - **Only the first year file downloaded** — allow multiple downloads for photos.google.com.
 - **`Immich rejected the API key (HTTP 403); it needs …`** — the Immich key needs `asset.read` and `user.read`; `albums` also needs `album.read`, `album.create` and `albumAsset.create`.

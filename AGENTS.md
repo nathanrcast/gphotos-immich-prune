@@ -33,6 +33,7 @@ CLI: `python3 -m gphotos_immich_prune {index,match,missing,albums,report}` (need
 - `albums --apply` is additive only: create an album, add assets. Never remove, rename or share, and never fill an existing Immich album that is shared (it would expose private photos). Only non-shared Google albums, for now.
 - `albums.match_item` is looser than `match.decide_one` (accepts degraded and near-date copies). Never use it to decide trash.
 - A download plan lists exactly what Immich lacks, so it must never load as a trash plan: items live under `downloads` (never `items`) with `"kind": "download"`; trash plans carry `"kind": "trash"` and `loadPlan` refuses any other kind.
+- Trash log: every item sent is in it. Entries are saved as `unknown` before the send and taken back only on a clear "not done" (rejection, 429, refused session, Stop or account change before sending). `trashed` is final and `unknown` gives way only to `trashed`; both are decided inside one readwrite transaction. `XwAOJf` is never repeated without a fresh re-check unless the answer was a clear "not done". A failed log write stops the run. `unknown` never counts as done.
 - Account pinning: no Google call is sent when the tab's account differs from the one the job started with.
 - Userscript state is one IndexedDB per Google account. A job keeps the store it opened; records are never moved or copied between databases. The v0.4 database (`gphotos-immich-prune`) is used only for the account in its `meta.account`, and is never upgraded.
 - The shipped userscript has no test hook; the test appends its own.
@@ -61,6 +62,7 @@ CLI: `python3 -m gphotos_immich_prune {index,match,missing,albums,report}` (need
 - Immich `search/metadata` also returns assets of partners shown in the timeline; filter on `ownerId`.
 - Camera filenames repeat across years; filename alone never matches.
 - Immich `localDateTime` is wall-clock stored as UTC; compare against Google `timestamp + tzOffset`.
+- What `fDcn4b` returns for an item already in Trash has never been observed. Nothing may infer `trashed` from it.
 - `fDcn4b` has no explicit "not in any album" signal; the re-check relies on the export-time shared index plus live album flags.
 - Browsers may block multiple automatic downloads; allow them for photos.google.com.
 - Firefox runs the userscript in a content-script sandbox: copy page-owned typed arrays (e.g. the `crypto.subtle.digest` result) with `Array.from` before calling their methods.
