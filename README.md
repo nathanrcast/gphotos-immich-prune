@@ -113,7 +113,7 @@ Shared-album items carry different internal keys from the same items in your lib
 
 Fill the scope — a **year** (e.g. `2015`) or a **from/to** date range — and press **Export**. Leaving the scope blank exports everything.
 
-Export lists the library, builds the shared-album/shared-link index, collects filename, size, quality and "counts against storage" for each item, and downloads `google-inventory-alice-<year>.json`. Progress is saved in IndexedDB: if you **Stop**, reload, or the laptop sleeps, press Export again with the same scope and it resumes. **Reset saved progress** clears it for the account the tab is signed in to, downloading that account's trash log first if it has entries.
+Export lists the library, builds the shared-album/shared-link index, collects filename, size, quality and "counts against storage" for each item, and downloads `google-inventory-alice-<year>.json`. Progress is saved in IndexedDB: if you **Stop**, reload, or the laptop sleeps, press Export again with the same scope and it resumes. **Reset saved progress** clears it for the account the tab is signed in to, If that account's trash log has entries, it is downloaded first and you are asked to confirm you have the file; Cancel keeps everything.
 
 ### 2. Match (the dry run)
 

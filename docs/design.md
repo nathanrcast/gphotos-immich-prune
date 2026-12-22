@@ -8,9 +8,9 @@ Constraint that shapes the design: since 2025-03-31 the official Google Photos L
 
 ## Flow (three steps, only the last writes anything)
 
-1. **Export (read-only, browser):** userscript on photos.google.com → `google-inventory.json`.
-2. **Match (read-only, CLI):** `gphotos-immich-prune match google-inventory.json` → indexes Immich, writes `report.csv`, `summary.txt` and `plan.json` (the trash list). **This is the dry run.**
-3. **Trash (browser):** userscript loads `plan.json`, re-checks each item live, moves to Google **Trash** (60-day recoverable; never empties trash), downloads `trash-log.json`.
+1. **Export (read-only, browser):** userscript on photos.google.com → `google-inventory-<name>-<year>.json` (`<name>`: the Google address before the `@`).
+2. **Match (read-only, CLI):** `gphotos-immich-prune match google-inventory-<name>-<year>.json` → indexes Immich, writes `report.csv`, `summary.txt` and `plan.json` (the trash list). **This is the dry run.**
+3. **Trash (browser):** userscript loads `plan.json`, re-checks each item live, moves to Google **Trash** (60-day recoverable; never empties trash), downloads `trash-log-<name>.json`.
 
 ## Scale: 2007–present, 50 GB+ (assume 30–60k items)
 
@@ -61,7 +61,7 @@ Trash only if an Immich asset matches, is not trashed/offline, and is at least a
 
 ## Album copy (`albums`)
 
-Userscript "Export albums" writes `google-albums.json` (non-shared, no shared link), resumable per album. Filenames come from the library records by dedupKey, else batch info. The CLI matches items against the same Immich index, reuses or creates the album, and adds assets; dry run unless `--apply`. Items Immich lacks go to a normal `download-plan.json`, so a from-scratch copy is: download, import, re-run. Shared albums are a later step.
+Userscript "Export albums" writes `google-albums-<name>.json` (non-shared, no shared link), resumable per album. Filenames come from the library records by dedupKey, else batch info. The CLI matches items against the same Immich index, reuses or creates the album, and adds assets; dry run unless `--apply`. Items Immich lacks go to a normal `download-plan.json`, so a from-scratch copy is: download, import, re-run. Shared albums are a later step.
 
 ## Verification
 
