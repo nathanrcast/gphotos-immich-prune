@@ -90,17 +90,17 @@ def _connection(prof):
 
 
 def _family(prof, everyone, keys_of=()):
-    """(all profiles, {name: Immich user id}) for the keys this command reads anyway, plus the profile's own."""
+    """(all profiles, {name: (Immich user id, name)}) for the keys this command reads anyway, plus the profile's own."""
     seen = {p.name: profiles.resolve_user(p) for p in keys_of}
     return everyone, seen
 
 
-def _guard(db, prof, user_id, family):
-    """Every reason not to use, or to bind, a profile's cache with this Immich user."""
+def _guard(db, prof, user, family):
+    """Every reason not to use, or to bind, a profile's cache with this Immich user, given as (id, name)."""
     profiles.check_google(prof, store.get_meta(db, "google_account"))
-    if user_id:
-        immich.check_pinned(db, user_id)
-    profiles.check_shared_user(prof, user_id, *family)
+    if user[0]:
+        immich.check_pinned(db, user[0])
+    profiles.check_shared_user(prof, user, *family)
 
 
 def _announce(db, prof, was_bound):
@@ -116,7 +116,7 @@ def cmd_index(args):
         url, key = _connection(prof)
         if not key:
             raise immich.ImmichError(f"{prof.key_label} is not set")
-        _guard(db, prof, immich.whoami(url, key)[0], _family(prof, everyone))
+        _guard(db, prof, immich.whoami(url, key), _family(prof, everyone))
         was_bound = store.get_meta(db, "immich_user_id")
         n = immich.refresh_index(db, config=(url, key), pinned=True)
         _announce(db, prof, was_bound)
@@ -137,9 +137,10 @@ def _ensure_index(db, args, prof=None, family=None):
     url, key = _connection(prof)
     tag = f"[{prof.name}] " if prof else ""
     # A refused or failed user lookup ends the run; it never falls back to the cache.
-    current = (immich.normalise_url(url), immich.whoami(url, key)[0]) if url else None
+    user = immich.whoami(url, key) if url else None
+    current = (immich.normalise_url(url), user[0]) if url else None
     if prof:
-        _guard(db, prof, current[1] if current else built_for[1], family)
+        _guard(db, prof, user or (built_for[1], store.get_meta(db, "immich_user_name")), family)
     if args.refresh_index:
         why = "forced by --refresh-index"
     elif store.immich_count(db) == 0:

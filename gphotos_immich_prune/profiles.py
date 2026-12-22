@@ -160,12 +160,18 @@ def cached(prof, key):
 
 
 def resolve_user(prof):
-    """The Immich user id the profile's key has now, or None if it can't be told."""
+    """(id, name) of the Immich user the profile's key has now, or None if it can't be told."""
     try:
         key = prof.key()
-        return immich.whoami(prof.immich_url, key)[0] if key else None
+        return immich.whoami(prof.immich_url, key) if key else None
     except (immich.ImmichError, ValueError, OSError):
         return None
+
+
+def cached_user(prof):
+    """(id, name) of the user the profile's cache is bound to, or None."""
+    user_id = cached(prof, "immich_user_id")
+    return (user_id, cached(prof, "immich_user_name")) if user_id else None
 
 
 def check_google(prof, bound):
@@ -181,24 +187,52 @@ def bind_google(db, prof):
     check_google(prof, store.get_meta(db, "google_account"))
 
 
-def check_shared_user(prof, user_id, everyone, seen):
-    """Refuse an Immich user shared with another profile unless one of the two says so.
+def declared_same(prof, everyone):
+    """Names of the profiles that `same_immich_as` links to `prof`, in either direction and through others."""
+    names = {prof.name}
+    while True:
+        more = set()
+        for p in everyone.values():
+            if p.same_immich_as and (p.name in names or p.same_immich_as in names):
+                more |= {p.name, p.same_immich_as}
+        if more <= names:
+            return names
+        names |= more
 
-    `seen` holds the users of keys read in this run; the caches add what earlier runs bound. The server is left
-    out of the comparison on purpose: one server can be reached by two addresses.
+
+def check_shared_user(prof, user, everyone, seen):
+    """Hold the profiles' Immich users against what `same_immich_as` declares: linked ones are one user, others not.
+
+    `user` is (id, name) of `prof`; `seen` holds the users of keys read in this run, and the caches add what
+    earlier runs bound. The server is left out on purpose: one server can be reached by two addresses.
     """
-    if not user_id:
+    if not user or not user[0]:
         return
+    same = declared_same(prof, everyone)
+
+    def who(u):
+        return f"{u[1] or '(unnamed)'} (user {u[0]})"
+
+    def bound_to(user_id, other):
+        return " or ".join(p.db_path for p in (prof, other) if cached(p, "immich_user_id") == user_id)
+
     for other in everyone.values():
-        if other.name == prof.name or prof.same_immich_as == other.name or other.same_immich_as == prof.name:
+        if other.name == prof.name:
             continue
-        if user_id in (seen.get(other.name), cached(other, "immich_user_id")):
-            paths = " or ".join(p.db_path for p in (prof, other) if cached(p, "immich_user_id") == user_id)
-            stale = f", and delete the cache bound by the wrong key ({paths})" if paths else ""
-            raise immich.ImmichError(
-                f"profiles {prof.name} and {other.name} are the same Immich user. If a key is wrong, fix "
-                f"{prof.key_label} or {other.key_label}{stale}. If they are one person with two Google accounts, "
-                f"add `same_immich_as = {other.name}` to [{prof.name}]")
+        for theirs in filter(None, (seen.get(other.name), cached_user(other))):
+            keys = f"{prof.key_label} or {other.key_label}"
+            if other.name in same and theirs[0] != user[0]:
+                raise immich.ImmichError(
+                    f"same_immich_as says profiles {prof.name} and {other.name} are one Immich user, but "
+                    f"{prof.name} is {who(user)} and {other.name} is {who(theirs)}. Remove the line, or fix a wrong "
+                    f"key ({keys}); a cache bound by a wrong key must be deleted")
+            if other.name not in same and theirs[0] == user[0]:
+                paths = bound_to(user[0], other)
+                stale = f", and delete the cache bound by the wrong key ({paths})" if paths else ""
+                raise immich.ImmichError(
+                    f"profiles {prof.name} and {other.name} are the same Immich user. If a key is wrong, fix "
+                    f"{keys}{stale}. If they are one person with two Google accounts, "
+                    f"add `same_immich_as = {other.name}` to [{prof.name}]")
 
 
 def check(prof, everyone, seen):
@@ -220,9 +254,9 @@ def check(prof, everyone, seen):
         check_google(prof, cached(prof, "google_account"))
     except ValueError as e:
         fail(f"error: {e}")
-    for user_id in dict.fromkeys((seen.get(prof.name), bound)):
+    for user in (seen.get(prof.name), cached_user(prof)):
         try:
-            check_shared_user(prof, user_id, everyone, seen)
+            check_shared_user(prof, user, everyone, seen)
         except immich.ImmichError as e:
             fail(f"error: {e}")
             break

@@ -692,6 +692,55 @@ class SameImmichUser(Case):
         self.assertEqual(self.match(who="bob", inv="bob.json"), 0, self.stderr)
         self.assertEqual(len(self.plan("bob")["items"]), 1)
 
+    def three(self, links):
+        self.env = {"K": "alice-secret"}
+        self.ini(*(section(n, key_env="K", same_immich_as=links.get(n)) for n in ("alice", "bob", "carol")))
+        for name in ("alice", "bob", "carol"):
+            self.inventory([rec()], f"{name}@example.com", f"{name}.json")
+            self.assertEqual(self.match(who=name, inv=f"{name}.json"), 0, self.stderr)
+        self.assertEqual(self.cli("profiles", "check"), 0, self.stdout)
+
+    def test_a_chain_of_links_is_one_group(self):
+        self.three({"alice": "bob", "bob": "carol"})
+
+    def test_a_chain_pointing_the_other_way(self):
+        self.three({"bob": "alice", "carol": "bob"})
+
+    def test_all_naming_one_profile_is_one_group(self):
+        self.three({"bob": "alice", "carol": "alice"})
+
+    def declare(self):
+        self.ini(section("alice", same_immich_as="bob"), section("bob"))
+
+    FALSE = ("same_immich_as says profiles alice and bob are one Immich user, but alice is Alice (user alice-id) "
+             "and bob is Bob (user bob-id)")
+
+    def test_a_false_declaration_with_the_other_key(self):
+        self.declare()
+        self.assert_refused(self.FALSE)
+        self.assertIsNone(self.bound())
+        self.assertEqual(self.cli("profiles", "check"), 1)
+        self.assertEqual(self.stdout.count("status: UNUSABLE"), 2, self.stdout)
+        self.assertIn(self.FALSE, self.stdout)
+
+    def test_a_false_declaration_with_the_other_cache(self):
+        self.bind_bob()
+        self.declare()
+        del self.env["IMMICH_API_KEY_BOB"]
+        for argv in (("match", "inv.json"), ("missing", "inv.json"), ("albums", "a.json"), ("index",)):
+            self.assert_refused(self.FALSE, *argv, "--profile", "alice")
+            self.assertIsNone(self.bound())
+
+    def test_a_declaration_about_an_unknown_user_carries_on(self):
+        self.declare()
+        self.assertEqual(self.cli("missing", "inv.json", "--profile", "alice"), 0, self.stderr)
+        self.assertEqual(self.bound(), "alice-id")
+
+    def test_a_false_link_further_along_the_chain(self):
+        self.env["IMMICH_API_KEY_BOB"] = "alice-secret"
+        self.ini(section("alice", same_immich_as="bob"), section("bob", same_immich_as="carol"), section("carol"))
+        self.assert_refused("profiles alice and carol are one Immich user")
+
     def test_twins_among_the_other_accounts(self):
         three = (section("bob"), section("carol"))
         self.env["IMMICH_API_KEY_CAROL"] = "bob-secret"
