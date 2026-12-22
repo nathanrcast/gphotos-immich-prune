@@ -18,7 +18,7 @@ keys.get(id)   keys.set(id, key, { remember })   keys.forget(id)
 
 ## Tasks
 1. The three databases from `extension_plan.md` § Storage. `putMany` and `tx` reject on abort, so a full disk is never mistaken for success.
-2. `create` takes identities **already read** from the tab and from `/api/users/me`; there is no free-text account field. Refuse a Google account that already has a profile (case-insensitive).
+2. `create` takes identities **already read** from the tab and from `/api/users/me`; there is no free-text account field. Refuse a Google account that already has a profile (case-insensitive). If another profile already has the same Immich user, refuse unless the caller passes an explicit confirmation; the app must ask before creating it ("is this the same person?"), as the CLI requires `same_immich_as`.
 3. `update` can change the label, options and `acceptFrom`, not the bound accounts. `acceptFrom` rejects the profile itself and unknown ids. Removing a profile removes it from every `acceptFrom`.
 4. `keys.set` requires `whoami` to return the bound user; the check is passed in as a function, so this ticket doesn't depend on GX-07.
 5. Keys: `storage.session` by default; `remember` writes to `gip-main`. Never `storage.local` or `storage.sync`.
@@ -28,6 +28,7 @@ keys.get(id)   keys.set(id, key, { remember })   keys.forget(id)
 ## Guards
 - duplicate Google account
 - key resolves to another user
+- a second profile on one Immich user needs explicit confirmation
 - bound accounts can't be edited
 - shared index survives while another profile needs it
 

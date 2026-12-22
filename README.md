@@ -222,10 +222,11 @@ key_env = IMMICH_API_KEY_BOB
 
 | Field | Meaning |
 |---|---|
-| `google` | The Google account of the inventory and album export. Anything else is refused. No two profiles may share one. |
+| `google` | The Google account of the inventory and album export. Anything else is refused. No two profiles may share one. The cache remembers it from the first export it accepts. |
 | `immich_url` | That person's Immich server. Use the final address: redirects are not followed. |
 | `key_env` | The **name** of the environment variable holding their Immich key, never the key itself. Profiles sharing a variable must share a server. |
 | `accept_from` | Optional, comma-separated profile names whose copies also count. Empty by default. |
+| `same_immich_as` | Optional, one other profile name. Says that both use the same Immich user on purpose (see below). Needs the same `immich_url`. |
 
 A profile name may use letters, digits, `-` and `_` (up to 32).
 
@@ -242,7 +243,7 @@ python3 -m gphotos_immich_prune match google-inventory-alice-2015.json --profile
 python3 -m gphotos_immich_prune match google-inventory-bob-2015.json --profile bob       # writes out/bob/
 ```
 
-`profiles check` says for each profile whether the key is set, which Immich user it is, which permissions are missing or unneeded and how old the index is. It exits with status 1 if any profile is unusable.
+`profiles check` says for each profile whether the key is set, which Immich user it is, which permissions are missing or unneeded and how old the index is. It exits with status 1 if any profile is unusable, including when two profiles turn out to be the same Immich user.
 
 Alice's items are matched against Alice's Immich account. A photo that only Bob's account holds is **kept** and reported as `other_account`. For that, `match` also reads the other profiles' accounts, each with its own key and index; one that can't be read is skipped with a note.
 
@@ -250,12 +251,33 @@ If Alice decides that Bob's copy is enough (say he uploaded the whole holiday fo
 
 > **This can leave Alice without her own copy.** After trashing, those photos exist for her only as long as Bob keeps them, and only if she can see them in Immich.
 
-With `accept_from`, Bob's account must be readable: if his index is out of date and can't be refreshed, the run stops. `missing` also counts an accepted account's copy as present, so it is not in Alice's download plan. `albums` only ever adds her own assets.
+With `accept_from`, Bob's account must be readable: if his index is out of date and can't be refreshed, the run stops. `missing` also leaves out what Bob holds, and prints how many (`not listed because bob holds a copy: N`). For Bob's account that takes the same bytes, or a copy good enough to trash on; a photo that merely has the same name and roughly the same time stays in Alice's download plan. `albums` only ever adds her own assets.
+
+### One person, two Google accounts
+
+Two profiles may point at the same Immich user only if one of them says so, because otherwise it usually means a key ended up in the wrong variable, and Alice's photos would be checked against Bob's library:
+
+```ini
+[alice]
+google = alice@example.com
+immich_url = http://immich.local:2283
+key_env = IMMICH_API_KEY_ALICE
+
+[alice-work]
+google = alice.work@example.com
+immich_url = http://immich.local:2283
+key_env = IMMICH_API_KEY_ALICE
+same_immich_as = alice
+```
+
+Without that line, `match`, `missing`, `albums` and `index` stop before using either account. The field links two profiles; with three Google accounts, every pair needs a link (for example each names the next).
 
 ### How profiles behave
 
-- The cache is `.cache/<name>/prune.db` and output goes to `out/<name>/` (`--out` changes it), both relative to the current folder. `--db` can't be combined with `--profile`.
-- The first refresh pins the cache to that Immich user. If the key later belongs to another user, the run stops; fix the key or use a new profile name. A new server address for the same user just re-pages.
+- The cache is `.cache/<name>/prune.db` in the folder of the profiles file, wherever you run from. Output goes to `out/<name>/` in the current folder (`--out` changes it). `--db` can't be combined with `--profile`.
+- The first refresh pins the cache to that Immich user and says which one: check that line. If the key later belongs to another user, the run stops; fix the key or use a new profile name. A new server address for the same user just re-pages.
+- The first accepted export pins the cache to that Google account. Changing or swapping `google =` under the same name stops the run; use a new profile name. `report` prints the account its decisions belong to.
+- If the very first run used the wrong key, delete the `.cache/<name>/` it created, then fix the key.
 - `IMMICH_URL` and `IMMICH_API_KEY` are not used with `--profile`; if set, a note says they were ignored.
 - If a profile's key variable is unset, only that profile's own fresh cache is reused, marked `offline: not checked against a key`. This also applies to an accepted account.
 
@@ -389,6 +411,7 @@ Everything runs locally. The userscript talks only to photos.google.com in your 
 - **Export stops with an auth message** — your session token expired; reload the tab and press Export again (it resumes).
 - **Only the first year file downloaded** — allow multiple downloads for photos.google.com.
 - **`Immich rejected the API key (HTTP 403); it needs …`** — the Immich key needs `asset.read` and `user.read`; `albums` also needs `album.read`, `album.create` and `albumAsset.create`.
+- **`profiles … are the same Immich user`** — usually a key in the wrong variable. Fix it and delete the cache the message names. If it really is one person with two Google accounts, add [`same_immich_as`](#one-person-two-google-accounts).
 - **`Immich answered with a redirect`** — set the URL to the address the server ends up at (often the `https://` one).
 - **Everything is `unmatched`** — compare a known photo in the Probe file and Immich: filename, dimensions and time should agree. A wrong timezone shows as a whole-hour offset; please open an issue with the (redacted) Probe output.
 - **Lots of `near_miss`** — usually Immich copies that came from Google downloads with EXIF stripped; see `--date-tolerance`.

@@ -16,10 +16,19 @@ parseIsoMs(s)            parseNaiveMs(s)            parseDurationS(v)
 toRow(asset) → { id, name, nameKey, checksum, localMs, utcMs, width, height, size, durationS, type, trashed, offline, liveVideoId, ownerId }
 // match.js
 buildIndex(rows) → { byName(nameKey), byChecksum(hex) }      // trashed and offline rows excluded
-decide(records, index, opts, others = []) → Decision[]       // others: [{ label, index, accepted }]
-inImmich(record, index) → 'checksum' | 'name_time' | ''
+decide(records, index, opts, others = [], user = '') → Decision[]
+                                    // user: Immich user id of `index`; others: [{ label, index, accepted, user }]
+inImmich(record, index) → 'checksum' | 'name_time' | ''     // own library only
+holdsCopy(record, index) → bool                              // another account: checksum, or decide_one would trash (default opts)
 ```
 Pure functions: no DOM, no browser APIs, no clock.
+
+Rules for several accounts, as `match.py` has them:
+- `owner` is `''` for the person's own copy, otherwise the label of the account holding it.
+- A trash from an accepted account is that account's decision (`tier`, `immichId`, `note`) with `owner` set.
+- An `other_account` row is a keep that carries the other account's `owner`, `tier` and `immichId`; its note is `<label>'s account holds a good copy; it counts only if accept_from names <label>`.
+- `many_to_one` groups by (Immich user id of the owner, `immichId`). Two labels with one user are one owner. The server is left out on purpose: one server can have two addresses. An `other` without a user id counts under its label.
+- `many_to_one` and `only_quota` change only `decision`, `reason` and `note`; `owner`, `tier` and `immichId` stay.
 
 ## Tasks
 1. Turn every case in `tests/test_match.py`, and the `others` cases from GX-03, into JSON vectors: records, assets, options, others, expected decisions. Python and JS tests both read them.
