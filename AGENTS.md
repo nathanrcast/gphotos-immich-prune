@@ -20,12 +20,14 @@ CLI: `python3 -m gphotos_immich_prune {index,match,missing,albums,report}` (need
 
 - `userscript/gphotos-immich-prune.user.js` — single file, no build. Probe / Export / Export albums / Trash from plan / Download from plan.
 - `gphotos_immich_prune/` — `store.py` (sqlite), `immich.py` (paging), `match.py` (decision rules), `albums.py` (album copy), `report.py`, `cli.py`.
-- `tests/test_match.py` — keep rules and match tiers. `tests/test_albums.py` — album targets and matching.
+- `tests/test_match.py` — keep rules and match tiers. `tests/test_albums.py` — album targets and matching. `tests/test_index_owner.py` — index ownership, binding and cache upgrade.
 - `docs/design.md` — approved design. `THIRD_PARTY_NOTICES` — GPTK MIT notice.
 
 ## Invariants
 
 - Default is KEEP. Trash needs a positive match; any unknown (album info, owner, filename, dims, duration) keeps.
+- Index binding: no match against an index whose server or user differs from the current `IMMICH_URL` / key. If `/api/users/me` can't be read, refuse; never guess. Only one of the two variables set is an error; with neither, a fresh index is reused offline and its owner printed. Lookups run inside one read transaction that re-checks the binding (`cli._reading`).
+- Own assets only: an asset not owned by the indexed user (partner sharing, or no `ownerId`) never enters the index.
 - Never permanent delete, never empty Trash. The only write RPC is `XwAOJf` with action 1 (move to Trash).
 - Read-only everywhere except the userscript's "Start trash" and the CLI's `albums --apply`. "Download from plan" only requests zips (`yCLA7` token, `dnv2s` poll; ported from GPTK, unverified live) and never calls `XwAOJf`.
 - `albums --apply` is additive only: create an album, add assets. Never remove, rename or share, and never fill an existing Immich album that is shared (it would expose private photos). Only non-shared Google albums, for now.
@@ -53,6 +55,7 @@ CLI: `python3 -m gphotos_immich_prune {index,match,missing,albums,report}` (need
 - Shared-album item mediaKeys differ from library mediaKeys; only the dedupKey matches. Never drop the dedupKey from the shared index or the re-check.
 - dedupKey is the base64 SHA-1 Immich stores (confirmed on mobile-uploaded assets), so `--exact-checksum` is safe to use.
 - Album-item keys may differ from library mediaKeys, so the shared index stores both mediaKey and dedupKey.
+- Immich `search/metadata` also returns assets of partners shown in the timeline; filter on `ownerId`.
 - Camera filenames repeat across years; filename alone never matches.
 - Immich `localDateTime` is wall-clock stored as UTC; compare against Google `timestamp + tzOffset`.
 - `fDcn4b` has no explicit "not in any album" signal; the re-check relies on the export-time shared index plus live album flags.

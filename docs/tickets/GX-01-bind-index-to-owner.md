@@ -1,6 +1,6 @@
 # GX-01: Bind the Immich index to its owner
 
-**Status:** TODO · **Wave:** 0 · **Depends on:** PR #6 merged · **Size:** M · **Risk:** H
+**Status:** DONE (live count check pending maintainer) · **Wave:** 0 · **Depends on:** PR #6 merged · **Size:** M · **Risk:** H
 
 ## Goal
 The CLI only ever matches against assets owned by the Immich user whose key built the index, and never reuses an index that belongs to someone else.
@@ -29,11 +29,11 @@ The CLI only ever matches against assets owned by the Immich user whose key buil
 - `/users/me` refused → error, no plan written
 
 ## Acceptance
-- [ ] A partner-owned asset that would match is reported `unmatched`.
-- [ ] Building the index as Bob and then running `match` with Alice's key inside the age limit re-indexes; no Bob row survives.
-- [ ] A key without `user.read` gives an error that names the permission, and no plan is written.
-- [ ] `albums` never proposes an asset owned by someone else.
-- [ ] A cache made by the previous version is rebuilt once, and its `album_map` is intact.
+- [x] A partner-owned asset that would match is reported `unmatched`.
+- [x] Building the index as Bob and then running `match` with Alice's key inside the age limit re-indexes; no Bob row survives.
+- [x] A key without `user.read` gives an error that names the permission, and no plan is written.
+- [x] `albums` never proposes an asset owned by someone else.
+- [x] A cache made by the previous version is rebuilt once, and its `album_map` is intact.
 
 ## Do not
 - Add profiles or flags (GX-03).
