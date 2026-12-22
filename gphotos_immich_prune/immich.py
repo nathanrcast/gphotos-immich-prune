@@ -14,15 +14,29 @@ class ImmichError(Exception):
     pass
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib resends x-api-key to wherever a redirect points, even another host."""
+
+    def redirect_request(self, *args):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def check_printable(name, value):
+    if not all(" " <= c <= "~" for c in value):
+        raise ImmichError(f"{name} contains control or non-ASCII characters")
+
+
 def env_config():
     """(url, key) from the environment. Errors never repeat the values: they can hold secrets."""
     url = os.environ.get("IMMICH_URL", "").strip().rstrip("/")
     key = os.environ.get("IMMICH_API_KEY", "").strip()
     if "@" in url:
         raise ImmichError("IMMICH_URL must not contain a user name or password")
-    for name, value in (("IMMICH_URL", url), ("IMMICH_API_KEY", key)):
-        if not all(" " <= c <= "~" for c in value):
-            raise ImmichError(f"{name} contains control or non-ASCII characters")
+    check_printable("IMMICH_URL", url)
+    check_printable("IMMICH_API_KEY", key)
     return url, key
 
 
@@ -45,9 +59,13 @@ def _request(method, url, key, body=None, retries=3, perm="asset.read"):
     )
     for attempt in range(retries):
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with _OPENER.open(req, timeout=60) as resp:
                 return json.load(resp)
         except urllib.error.HTTPError as e:
+            if 300 <= e.code < 400:
+                # The Location is not repeated: it can carry credentials.
+                raise ImmichError(f"Immich answered with a redirect (HTTP {e.code}), which is not followed because it "
+                                  "would send the API key on; set the Immich URL to the final address") from None
             if e.code in (401, 403):
                 raise ImmichError(f"Immich rejected the API key (HTTP {e.code}); it needs {perm}")
             if e.code >= 500 and attempt < retries - 1:
@@ -61,7 +79,7 @@ def _request(method, url, key, body=None, retries=3, perm="asset.read"):
             raise ImmichError(f"cannot reach Immich: {e.reason}")
         except (ValueError, http.client.HTTPException):
             # Their messages can quote a header value, which is the key.
-            raise ImmichError("bad request or response talking to Immich; check IMMICH_URL and IMMICH_API_KEY") from None
+            raise ImmichError("bad request or response talking to Immich; check the Immich URL and API key") from None
     raise ImmichError("unreachable")
 
 
@@ -82,6 +100,14 @@ def whoami(url, key):
     if not isinstance(res, dict) or not res.get("id") or not isinstance(res["id"], str):
         raise ImmichError("Immich did not say which user this key belongs to")
     return res["id"], res.get("name") or ""
+
+
+def key_permissions(url, key):
+    res = _request("GET", f"{url}/api/api-keys/me", key, perm="a valid key")
+    perms = res.get("permissions") if isinstance(res, dict) else None
+    if not isinstance(perms, list) or not all(isinstance(p, str) for p in perms):
+        raise ImmichError("Immich did not list the key's permissions")
+    return perms
 
 
 PAGE_SIZE = 1000
@@ -127,13 +153,32 @@ def index_is_stale(indexed_at, max_age_h, now=None):
     return age is None or age > max_age_h
 
 
-def refresh_index(db, log=print):
-    """Full re-page of the key user's own assets; every other row is dropped."""
-    url, key = _config()
+def check_pinned(db, user_id):
+    """A profile's index stays with the Immich user of its first refresh."""
+    bound = store.get_meta(db, "immich_user_id")
+    if bound and bound != user_id:
+        raise ImmichError(f"this key belongs to another Immich user than the profile's index "
+                          f"({store.get_meta(db, 'immich_user_name') or bound}); fix the key, or use a new profile name")
+
+
+def _invalidate(db):
     # Committed up front, so an interrupted refresh leaves an index that is never treated as fresh.
     db.execute("DELETE FROM meta WHERE k='immich_indexed_at'")
     db.commit()
+
+
+def refresh_index(db, log=print, config=None, pinned=False):
+    """Full re-page of the key user's own assets; every other row is dropped.
+
+    `config` is a profile's (url, key); `pinned` refuses a key of another user and leaves the index as it was.
+    """
+    url, key = config or _config()
+    if not pinned:
+        _invalidate(db)
     user_id, user_name = whoami(url, key)
+    if pinned:
+        check_pinned(db, user_id)
+        _invalidate(db)
     seen, kept = set(), set()
     n = 0
     last = 0
@@ -160,6 +205,8 @@ def refresh_index(db, log=print):
         for i in range(0, len(stale), 500):
             chunk = stale[i:i + 500]
             db.execute(f"DELETE FROM immich WHERE id IN ({','.join('?' * len(chunk))})", chunk)
+        if pinned:
+            check_pinned(db, user_id)  # again: another run may have bound it while this one was reading
         store.set_meta(db, "immich_server", normalise_url(url))
         store.set_meta(db, "immich_user_id", user_id)
         store.set_meta(db, "immich_user_name", user_name)

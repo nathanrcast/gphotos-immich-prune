@@ -6,7 +6,7 @@ import sqlite3
 import sys
 from datetime import datetime, timezone
 
-from . import albums, immich, match, report, store
+from . import albums, immich, match, profiles, report, store
 
 DEFAULT_DB = os.path.join(".cache", "prune.db")
 
@@ -24,11 +24,17 @@ def _parse_date(text, end=False):
     return ms + 86_400_000 if end else ms
 
 
-def _load_inventories(paths):
+def _check_account(account, prof, what):
+    if prof and str(account or "").casefold() != prof.google.casefold():
+        raise SystemExit(f"{what} is not from the Google account of profile {prof.name}; refusing")
+
+
+def _load_inventories(paths, prof=None):
     records, accounts, seen = [], set(), set()
     for p in paths:
         with open(p) as fh:
             inv = json.load(fh)
+        _check_account(inv.get("account"), prof, p)
         if inv.get("account"):
             accounts.add(inv["account"])
         for r in inv.get("records", []):
@@ -40,9 +46,53 @@ def _load_inventories(paths):
     return records, (accounts.pop() if accounts else None)
 
 
+def _setup(args):
+    """Resolve --profile: fill in the cache and output paths; return (profile, all profiles)."""
+    if args.profile is None:
+        if args.profiles is not None:
+            raise ValueError("--profiles needs --profile NAME")
+        if args.db is None:
+            args.db = DEFAULT_DB
+        if getattr(args, "out", None) is None:
+            args.out = "."
+        return None, {}
+    if args.db is not None:
+        raise ValueError("--db can't be combined with --profile: a profile has its own cache")
+    everyone = profiles.load(args.profiles or profiles.FILE)
+    prof = profiles.get(everyone, args.profile)
+    args.db = prof.db_path
+    if getattr(args, "out", None) is None:
+        args.out = prof.out_dir
+    ignored = [v for v in ("IMMICH_URL", "IMMICH_API_KEY") if v != prof.key_env and os.environ.get(v, "").strip()]
+    if ignored:
+        print(f"note: {' and '.join(ignored)} ignored: with --profile, the URL comes from the profile "
+              f"and the key from {prof.key_label}")
+    return prof, everyone
+
+
+def _connection(prof):
+    """(url, key), both empty when offline. A profile's key only ever goes with that profile's URL."""
+    if prof:
+        key = prof.key()
+        return (prof.immich_url, key) if key else ("", "")
+    url, key = immich.env_config()
+    if bool(url) != bool(key):
+        missing = "IMMICH_API_KEY" if url else "IMMICH_URL"
+        raise immich.ImmichError(f"{missing} is not set; set both IMMICH_URL and IMMICH_API_KEY, "
+                                 "or neither to reuse a fresh index offline")
+    return url, key
+
+
 def cmd_index(args):
+    prof, _ = _setup(args)
     db = _open(args.db)
-    n = immich.refresh_index(db)
+    if prof:
+        url, key = _connection(prof)
+        if not key:
+            raise immich.ImmichError(f"{prof.key_label} is not set")
+        n = immich.refresh_index(db, config=(url, key), pinned=True)
+    else:
+        n = immich.refresh_index(db)
     print(f"Immich index: {n} assets of {_owner_label(db)} in {args.db}")
 
 
@@ -51,15 +101,12 @@ def _owner_label(db):
     return f"{o['userName'] or '(unnamed)'} (user {o['userId']}) on {store.get_meta(db, 'immich_server')}"
 
 
-def _ensure_index(db, args):
+def _ensure_index(db, args, prof=None):
     """Refresh or reuse the cache; return the (server, user id, indexed_at) that was verified."""
     indexed_at = store.get_meta(db, "immich_indexed_at")
     built_for = (store.get_meta(db, "immich_server"), store.get_meta(db, "immich_user_id"))
-    url, key = immich.env_config()
-    if bool(url) != bool(key):
-        missing = "IMMICH_API_KEY" if url else "IMMICH_URL"
-        raise immich.ImmichError(f"{missing} is not set; set both IMMICH_URL and IMMICH_API_KEY, "
-                                 "or neither to reuse a fresh index offline")
+    url, key = _connection(prof)
+    tag = f"[{prof.name}] " if prof else ""
     # A refused or failed user lookup ends the run; it never falls back to the cache.
     current = (immich.normalise_url(url), immich.whoami(url, key)[0]) if url else None
     if args.refresh_index:
@@ -70,20 +117,47 @@ def _ensure_index(db, args):
         why = "index has no recorded owner"
     elif current and current != built_for:
         why = f"index belongs to {_owner_label(db)}, not to this key's user and server"
+    elif prof and not current and built_for[0] != immich.normalise_url(prof.immich_url):
+        why = "index was built from another server than the profile's"
     elif immich.index_is_stale(indexed_at, args.max_index_age):
         age = immich.index_age_hours(indexed_at)
         why = "index timestamp missing" if age is None else f"index is {age:.1f} h old (limit {args.max_index_age:g} h)"
     else:
         why = None
     if why:
-        immich.refresh_index(db)
+        if prof:
+            if not current:
+                raise immich.ImmichError(f"{prof.key_label} is not set, and the cached index can't be used: {why}")
+            immich.refresh_index(db, config=(url, key), pinned=True)
+        else:
+            immich.refresh_index(db)
         indexed_at = store.get_meta(db, "immich_indexed_at")
-        print(f"Immich index refreshed ({why}); indexed at {indexed_at}, {_owner_label(db)}")
+        print(f"{tag}Immich index refreshed ({why}); indexed at {indexed_at}, {_owner_label(db)}")
     else:
         offline = "" if current else " (offline: not checked against a key)"
-        print(f"Immich index reused{offline}: indexed at {indexed_at}, {immich.index_age_hours(indexed_at):.1f} h old, "
+        print(f"{tag}Immich index reused{offline}: indexed at {indexed_at}, {immich.index_age_hours(indexed_at):.1f} h old, "
               f"{_owner_label(db)}")
     return (*(current or built_for), indexed_at)
+
+
+def _others(args, prof, everyone, accepted_only=False):
+    """Open the other profiles' indexes, each with its own key: ([(match.Other, verified)], skipped names)."""
+    found, skipped = [], []
+    for p, accepted in profiles.others(everyone, prof) if prof else ():
+        if accepted_only and not accepted:
+            continue
+        try:
+            db = _open(p.db_path)
+            verified = _ensure_index(db, args, p)
+        except (immich.ImmichError, ValueError, OSError, sqlite3.Error) as e:
+            if accepted:
+                raise immich.ImmichError(f"copies from {p.name} are accepted (accept_from), "
+                                         f"but that account's index can't be used: {e}") from None
+            print(f"note: {p.name}'s account was not checked (not in accept_from): {e}")
+            skipped.append(p.name)
+            continue
+        found.append((match.Other(p.name, db, accepted), verified))
+    return found, skipped
 
 
 @contextlib.contextmanager
@@ -97,6 +171,16 @@ def _reading(db, verified):
         yield store.index_owner(db)
     finally:
         db.rollback()
+
+
+@contextlib.contextmanager
+def _reading_all(db, verified, others):
+    """`_reading` for the person's own index and every other one, held together; yields the own owner."""
+    with contextlib.ExitStack() as held:
+        owner = held.enter_context(_reading(db, verified))
+        for other, seen in others:
+            held.enter_context(_reading(other.db, seen))
+        yield owner
 
 
 def _scope_filter(records, args):
@@ -116,24 +200,34 @@ def _scope_filter(records, args):
 
 
 def cmd_match(args):
+    prof, everyone = _setup(args)
     db = _open(args.db)
-    verified = _ensure_index(db, args)
-    records, account = _load_inventories(args.inventory)
+    verified = _ensure_index(db, args, prof)
+    records, account = _load_inventories(args.inventory, prof)
     records, scope = _scope_filter(records, args)
     opts = match.Options(
         date_tolerance_ms=match.parse_tolerance(args.date_tolerance) if args.date_tolerance else 0,
         exact_checksum=args.exact_checksum, only_quota=args.only_quota,
     )
-    with _reading(db, verified) as owner:
-        decisions = match.decide(db, records, opts)
+    others, skipped = _others(args, prof, everyone)
+    with _reading_all(db, verified, others) as owner:
+        decisions = match.decide(db, records, opts, [o for o, _ in others])
         label, count = _owner_label(db), store.immich_count(db)
+        if prof and not prof.key():
+            label += " (offline: not checked against a key)"
+        extra = []
+        for o, seen in others:
+            what = "copies accepted from" if o.accepted else "checked, not accepted:"
+            unchecked = "" if everyone[o.label].key() else " (offline: not checked against a key)"
+            extra.append(f"{what} {o.label} = {_owner_label(o.db)}, indexed {seen[2]}{unchecked}")
+        extra += [f"not checked: {name}" for name in skipped]
     db.execute("DELETE FROM decisions")
     for d in decisions:
         db.execute("INSERT OR REPLACE INTO decisions VALUES (?,?,?)", (d.media_key, d.year, json.dumps(d.as_dict())))
-    store.set_meta(db, "decisions_owner", label)
+    store.set_meta(db, "decisions_owner", "; ".join([label, *extra]))
     db.commit()
     os.makedirs(args.out, exist_ok=True)
-    header = (f"Immich index owner: {label}\n"
+    header = (f"Immich index owner: {label}\n" + "".join(f"  {line}\n" for line in extra) +
               f"Immich assets: {count} (indexed {verified[2]})  Google items: {len(records)}  (dry run: nothing was changed)\n")
     print(report.write_outputs(decisions, args.out, header))
     path = report.write_plan(decisions, records, account, scope, args.out, owner)
@@ -141,14 +235,17 @@ def cmd_match(args):
 
 
 def cmd_missing(args):
+    prof, everyone = _setup(args)
     db = _open(args.db)
-    verified = _ensure_index(db, args)
-    records, account = _load_inventories(args.inventory)
+    verified = _ensure_index(db, args, prof)
+    records, account = _load_inventories(args.inventory, prof)
     records, scope = _scope_filter(records, args)
     if not args.include_not_owned:
         records = [r for r in records if r.get("isOwned") is True]
-    with _reading(db, verified) as owner:
-        missing = [r for r in records if not match.in_immich(db, r)]
+    others, _ = _others(args, prof, everyone, accepted_only=True)
+    with _reading_all(db, verified, others) as owner:
+        held = [db, *(o.db for o, _ in others)]
+        missing = [r for r in records if not any(match.in_immich(d, r) for d in held)]
     os.makedirs(args.out, exist_ok=True)
     path, text = report.write_missing(missing, account, scope, args.out, owner)
     print(f"Google items in scope: {len(records)}  missing from Immich: {len(missing)}")
@@ -157,15 +254,23 @@ def cmd_missing(args):
 
 
 def cmd_albums(args):
+    prof, _ = _setup(args)
     db = _open(args.db)
     found, account = albums.load(args.albums)
+    _check_account(account, prof, "the album export")
     if args.inventory:
-        records, inv_account = _load_inventories(args.inventory)
+        records, inv_account = _load_inventories(args.inventory, prof)
         if inv_account and account and inv_account != account:
             raise SystemExit("the inventory and the album export are from different Google accounts")
         albums.fill_from_inventory(found, records)
-    api = albums.Api()
-    verified = _ensure_index(db, args)
+    if prof:
+        config = _connection(prof)
+        if not config[1]:
+            raise immich.ImmichError(f"{prof.key_label} is not set")
+        api = albums.Api(config)
+    else:
+        api = albums.Api()
+    verified = _ensure_index(db, args, prof)
     existing = api.owned_albums()
     with _reading(db, verified) as owner:
         plans = albums.build(db, found, existing, args.only, args.exclude)
@@ -185,6 +290,7 @@ def cmd_albums(args):
 
 
 def cmd_report(args):
+    _setup(args)
     db = _open(args.db)
     rows = db.execute("SELECT data FROM decisions").fetchall()
     if not rows:
@@ -201,10 +307,23 @@ def cmd_report(args):
     print(report.write_outputs(decisions, args.out, header))
 
 
+def cmd_profiles(args):
+    if args.db is not None:
+        raise ValueError("--db has no effect on `profiles check`: each profile has its own cache")
+    everyone = profiles.load(args.profiles or profiles.FILE)
+    chosen = everyone.values() if args.profile is None else [profiles.get(everyone, args.profile)]
+    ok = True
+    for p in chosen:
+        lines, usable = profiles.check(p)
+        print("\n".join(lines))
+        ok = ok and usable
+    return 0 if ok else 1
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="gphotos-immich-prune",
                                 description="Match a Google Photos inventory against Immich; write a dry-run report and trash plan.")
-    p.add_argument("--db", default=DEFAULT_DB, help="sqlite cache (default %(default)s)")
+    p.add_argument("--db", help=f"sqlite cache (default {DEFAULT_DB}; not with --profile)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("index", help="page all Immich assets into the cache (needs IMMICH_URL, IMMICH_API_KEY)")
@@ -223,7 +342,7 @@ def build_parser():
     s.add_argument("--refresh-index", action="store_true", help="re-page Immich before matching")
     s.add_argument("--max-index-age", type=float, default=6.0, metavar="HOURS",
                    help="re-page Immich automatically when the cached index is older than this (default %(default)s)")
-    s.add_argument("--out", default=".", help="output directory (default: current)")
+    s.add_argument("--out", help="output directory (default: current, or out/NAME/ with --profile)")
     s.set_defaults(fn=cmd_match)
 
     s = sub.add_parser("missing", help="list Google items Immich lacks; write download-plan.json and missing.csv")
@@ -236,7 +355,7 @@ def build_parser():
     s.add_argument("--refresh-index", action="store_true", help="re-page Immich before matching")
     s.add_argument("--max-index-age", type=float, default=6.0, metavar="HOURS",
                    help="re-page Immich automatically when the cached index is older than this (default %(default)s)")
-    s.add_argument("--out", default=".", help="output directory (default: current)")
+    s.add_argument("--out", help="output directory (default: current, or out/NAME/ with --profile)")
     s.set_defaults(fn=cmd_missing)
 
     s = sub.add_parser("albums", help="copy non-shared Google albums to Immich (dry run unless --apply)")
@@ -249,20 +368,28 @@ def build_parser():
     s.add_argument("--refresh-index", action="store_true", help="re-page Immich before matching")
     s.add_argument("--max-index-age", type=float, default=6.0, metavar="HOURS",
                    help="re-page Immich automatically when the cached index is older than this (default %(default)s)")
-    s.add_argument("--out", default=".", help="output directory (default: current)")
+    s.add_argument("--out", help="output directory (default: current, or out/NAME/ with --profile)")
     s.set_defaults(fn=cmd_albums)
 
     s = sub.add_parser("report", help="re-render summary/report/sample from the last match")
     s.add_argument("--year", type=int)
-    s.add_argument("--out", default=".")
+    s.add_argument("--out")
     s.set_defaults(fn=cmd_report)
+
+    s = sub.add_parser("profiles", help="check every profile's key, user, permissions and index")
+    s.add_argument("action", choices=["check"])
+    s.set_defaults(fn=cmd_profiles)
+
+    for s in sub.choices.values():
+        s.add_argument("--profile", metavar="NAME", help="use this person's accounts, cache and output folder")
+        s.add_argument("--profiles", metavar="PATH", help=f"profiles file (default: {profiles.FILE})")
     return p
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
-        args.fn(args)
+        code = args.fn(args)
     except sqlite3.Error as e:
         if "locked" in str(e):
             e = "it is locked by another run; wait for that to finish, then run again"
@@ -271,4 +398,4 @@ def main(argv=None):
     except (immich.ImmichError, ValueError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
-    return 0
+    return code or 0

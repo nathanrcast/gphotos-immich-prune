@@ -196,8 +196,8 @@ def missing_records(plans):
 
 
 class Api:
-    def __init__(self):
-        self.url, self.key = immich._config()
+    def __init__(self, config=None):
+        self.url, self.key = config or immich._config()
 
     def owned_albums(self):
         return immich._request("GET", f"{self.url}/api/albums?isOwned=true", self.key, perm="album.read")
