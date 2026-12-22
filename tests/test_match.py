@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import hashlib
 import os
 import sys
@@ -34,10 +35,10 @@ def asset(**kw):
 
 
 def run(records, assets, **opts):
-    db = store.connect()
-    for a in assets:
-        store.add_asset(db, a)
-    return match.decide(db, records, match.Options(**opts))
+    with contextlib.closing(store.connect()) as db:
+        for a in assets:
+            store.add_asset(db, a)
+        return match.decide(db, records, match.Options(**opts))
 
 
 def one(r, assets, **opts):

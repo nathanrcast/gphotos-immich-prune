@@ -42,6 +42,7 @@ class FakeApi:
 class AlbumTests(unittest.TestCase):
     def setUp(self):
         self.db = store.connect()
+        self.addCleanup(self.db.close)
 
     def build(self, gs, existing=(), assets=None, **kw):
         for a in [asset()] if assets is None else assets:
