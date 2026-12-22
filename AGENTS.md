@@ -26,7 +26,7 @@ CLI: `python3 -m gphotos_immich_prune {index,match,missing,albums,report}` (need
 ## Invariants
 
 - Default is KEEP. Trash needs a positive match; any unknown (album info, owner, filename, dims, duration) keeps.
-- Index binding: no match against an index whose server or user differs from the current `IMMICH_URL` / key. If `/api/users/me` can't be read, refuse; never guess.
+- Index binding: no match against an index whose server or user differs from the current `IMMICH_URL` / key. If `/api/users/me` can't be read, refuse; never guess. Only one of the two variables set is an error; with neither, a fresh index is reused offline and its owner printed. Lookups run inside one read transaction that re-checks the binding (`cli._reading`).
 - Own assets only: an asset not owned by the indexed user (partner sharing, or no `ownerId`) never enters the index.
 - Never permanent delete, never empty Trash. The only write RPC is `XwAOJf` with action 1 (move to Trash).
 - Read-only everywhere except the userscript's "Start trash" and the CLI's `albums --apply`. "Download from plan" only requests zips (`yCLA7` token, `dnv2s` poll; ported from GPTK, unverified live) and never calls `XwAOJf`.

@@ -35,7 +35,7 @@ It also works the other way: it can list everything Google has that Immich doesn
  photos.google.com (your logged-in tab)          your computer                       Immich
  ┌──────────────────────────────┐   inventory   ┌───────────────────────────┐  asset.read  ┌────────┐
  │ userscript: 0 Probe          │──── JSON ────▶│ CLI: 2 match  (dry run)   │◀─────────────│  API   │
- │             1 Export         │               │   summary.txt report.csv  │              └────────┘
+ │             1 Export         │               │   summary.txt report.csv  │  user.read   └────────┘
  │             3 Trash from plan│◀── plan.json ─│   sample.csv  plan.json   │
  │                              │               │                           │
  │   Download from plan         │◀─ download- ──│ CLI: missing              │
@@ -84,6 +84,8 @@ python3 -m gphotos_immich_prune --help        # run from the checkout
 # or: pip install .   →   gphotos-immich-prune --help
 ```
 
+**Upgrading:** `plan.json` files made by earlier versions may rest on a partner's copy, because partner assets shared into your timeline counted as yours. After upgrading, re-run `match` and don't load an older plan.
+
 **Immich API key** — Immich → Account Settings → API Keys → New key, grant only `asset.read` and `user.read` (plus the ones listed under [Copy albums to Immich](#copy-albums-to-immich) if you use it). Then:
 
 ```bash
@@ -123,7 +125,7 @@ python3 -m gphotos_immich_prune match google-inventory-2015.json --year 2015 --o
 
 If your goal is freeing Google storage, add `--only-quota`: uploads from before June 2021 usually don't count toward your quota, so trashing them frees nothing (see [Large libraries](#large-libraries-year-by-year)). Add `--exact-checksum` once Probe has shown that `dedupKey` matches Immich's SHA-1.
 
-The first run pages your Immich assets into `.cache/prune.db`. It re-pages automatically when the cache is older than `--max-index-age` hours (default 6) or was built for a different Immich user or server than the current `IMMICH_URL` and `IMMICH_API_KEY`; `--refresh-index` forces it. With those variables unset, a cache that is still fresh is used offline, and the CLI prints whose it is. A cache made by an earlier version is rebuilt once. Then read:
+The first run pages your Immich assets into `.cache/prune.db`. It re-pages automatically when the cache is older than `--max-index-age` hours (default 6) or was built for a different Immich user or server than the current `IMMICH_URL` and `IMMICH_API_KEY`; `--refresh-index` forces it. With both variables unset, a cache that is still fresh is used offline, without any check against a key, and the CLI prints whose it is; with only one set, the run stops. A cache made by an earlier version is rebuilt once. Then read:
 
 - `out/2015/summary.txt` — per-year counts: trash, each keep reason, and GB freed;
 - `out/2015/sample.csv` — 25 random *trash* rows per year: open a few in Immich and Google and check they really are the same photo;
@@ -291,12 +293,12 @@ albums GOOGLE-ALBUMS.json      copy non-shared albums to Immich (dry run unless 
 report [--year YYYY] [--out DIR]   re-render outputs from the last match
 ```
 
-`--db` defaults to `.cache/prune.db`. `index` and `albums` need `IMMICH_URL` and `IMMICH_API_KEY`. So do `match` and `missing` whenever they have to re-page Immich, which is when the cache is empty, older than `--max-index-age`, made by an earlier version, or `--refresh-index` is given. When both are set, `match`, `missing` and `albums` check that the cache belongs to that server and key user, and re-page if not.
+`--db` defaults to `.cache/prune.db`. `index` and `albums` need `IMMICH_URL` and `IMMICH_API_KEY`. So do `match` and `missing` whenever they have to re-page Immich, which is when the cache is empty, older than `--max-index-age`, made by an earlier version, or `--refresh-index` is given. Set both or neither: with only one, the run stops. When both are set, `match`, `missing` and `albums` check that the cache belongs to that server and key user, and re-page if not. Surrounding whitespace is ignored; `IMMICH_URL` must not contain a user name or password. If another run changes the same `--db` while one is matching, one of them stops with an error.
 
 ## Safety model
 
 - **Default keep.** Every unknown — missing album info, owner, filename, dimensions or duration — keeps the item.
-- **Your own Immich copy only.** A partner's asset, or one with no owner, never counts. A cache built for another Immich user or server is not reused, and a key whose user can't be read stops the run.
+- **Your own Immich copy only.** A partner's asset, or one with no owner, never counts. A cache built for another Immich user or server is not reused, and a key whose user can't be read stops the run. The exception is offline use: with `IMMICH_URL` and `IMMICH_API_KEY` both unset, `match` and `missing` reuse a fresh cache without checking it against a key. Read the owner it prints (also at the top of `summary.txt`) before trashing.
 - **One write call to Google.** The only modifying request is "move to Trash". On the Immich side, only `albums --apply` writes, and it only adds. The tool never empties Trash and never deletes permanently.
 - **Typed confirmation and a pilot field** before any trash run.
 - **Live re-check** of each batch against the current state of your library.
