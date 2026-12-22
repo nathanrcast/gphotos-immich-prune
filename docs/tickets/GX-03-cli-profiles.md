@@ -19,12 +19,12 @@
    accept_from = bob
    ```
 
-   Optional `same_immich_as = <profile>` declares that two profiles use one Immich user on purpose; it must name another profile with the same server, and either of the two may carry it.
+   Optional `same_immich_as = <profile>` declares that two profiles use one Immich user on purpose; it must name another profile with the same server, and either of the two may carry it. Links form groups (direct or through other profiles).
 
    `key_env` is the **name** of an environment variable. A value that is not a valid variable name is an error that doesn't echo it, in case someone pastes the key itself.
 2. Reject on load: two profiles with the same `google`, an unknown name in `accept_from`, a profile that accepts itself, a missing field.
 3. `--profile NAME` on every subcommand: cache `.cache/<name>/prune.db` next to the profiles file, default output `out/<name>/` in the working directory. Refuse an inventory or album export whose account isn't the profile's (case-insensitive). The cache records the account of the first accepted export and refuses another one (use a new profile name).
-4. A profile's index is bound at its first refresh. If the key later resolves to another Immich user, **refuse**; don't rebuild. Two profiles that resolve to one Immich user without `same_immich_as` are refused before binding, and `profiles check` reports them.
+4. A profile's index is bound at its first refresh. If the key later resolves to another Immich user, **refuse**; don't rebuild. Two profiles that resolve to one Immich user without being in one `same_immich_as` group are refused before binding, as are profiles of one group that resolve to different users; `profiles check` reports both.
 5. `profiles check`: per profile, whether the key is set, the Immich user name, missing and unneeded permissions (`GET /api/api-keys/me`), index age. Exit 1 if any profile is unusable.
 6. `match.decide(db, records, opts, others=())`, where each `other` has a label, a db and `accepted`. Per item, exactly:
    1. `own = decide_one(db, rec, opts)`. If it is trash, done.
@@ -42,6 +42,7 @@
 - inventory account ≠ profile account
 - key resolves to a different user than the bound one
 - two profiles on one Immich user without `same_immich_as`
+- a `same_immich_as` link between two different users
 - export or profile names another Google account than the cache's
 - an accepted account's merely similar photo never hides an item from `missing`
 - policy keeps never reach step 3

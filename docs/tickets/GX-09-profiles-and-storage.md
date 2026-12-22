@@ -18,7 +18,7 @@ keys.get(id)   keys.set(id, key, { remember })   keys.forget(id)
 
 ## Tasks
 1. The three databases from `extension_plan.md` § Storage. `putMany` and `tx` reject on abort, so a full disk is never mistaken for success.
-2. `create` takes identities **already read** from the tab and from `/api/users/me`; there is no free-text account field. Refuse a Google account that already has a profile (case-insensitive). If another profile already has the same Immich user, refuse unless the caller passes an explicit confirmation; the app must ask before creating it ("is this the same person?"), as the CLI requires `same_immich_as`.
+2. `create` takes identities **already read** from the tab and from `/api/users/me`; there is no free-text account field. Refuse a Google account that already has a profile (case-insensitive). If another profile already has the same Immich user, refuse unless the caller passes an explicit confirmation; the app must ask before creating it ("is this the same person?"), as the CLI requires `same_immich_as`. Confirmed profiles form one group, and a confirmation never covers two different users.
 3. `update` can change the label, options and `acceptFrom`, not the bound accounts. `acceptFrom` rejects the profile itself and unknown ids. Removing a profile removes it from every `acceptFrom`.
 4. `keys.set` requires `whoami` to return the bound user; the check is passed in as a function, so this ticket doesn't depend on GX-07.
 5. Keys: `storage.session` by default; `remember` writes to `gip-main`. Never `storage.local` or `storage.sync`.

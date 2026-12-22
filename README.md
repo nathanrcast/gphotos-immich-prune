@@ -232,7 +232,7 @@ A profile name may use letters, digits, `-` and `_` (up to 32).
 
 ### Walkthrough: Alice and Bob
 
-Each person creates their own key with the permissions above. Then:
+Each person creates their own key with the permissions above. Then run `profiles check` **before the first `index` or `match`**: it shows which Immich user each key belongs to while nothing is bound yet.
 
 ```bash
 export IMMICH_API_KEY_ALICE=...
@@ -270,14 +270,14 @@ key_env = IMMICH_API_KEY_ALICE
 same_immich_as = alice
 ```
 
-Without that line, `match`, `missing`, `albums` and `index` stop before using either account. The field links two profiles; with three Google accounts, every pair needs a link (for example each names the next).
+Without that line, `match`, `missing`, `albums` and `index` stop before using either account. Links add up: with three or more Google accounts, a chain works, and so does every profile naming the same one. The line has to be true: if linked profiles turn out to be different Immich users, the same commands stop and `profiles check` reports it.
 
 ### How profiles behave
 
 - The cache is `.cache/<name>/prune.db` in the folder of the profiles file, wherever you run from. Output goes to `out/<name>/` in the current folder (`--out` changes it). `--db` can't be combined with `--profile`.
-- The first refresh pins the cache to that Immich user and says which one: check that line. If the key later belongs to another user, the run stops; fix the key or use a new profile name. A new server address for the same user just re-pages.
+- The first refresh pins the cache to that Immich user and says so: `profile alice is now bound to Immich user …`. Read that line, above all when only one person's key is set, because nothing can then tell a wrong key apart. If the key later belongs to another user, the run stops; fix the key or use a new profile name. A new server address for the same user just re-pages.
 - The first accepted export pins the cache to that Google account. Changing or swapping `google =` under the same name stops the run; use a new profile name. `report` prints the account its decisions belong to.
-- If the very first run used the wrong key, delete the `.cache/<name>/` it created, then fix the key.
+- Run `profiles check` before the first `index`. If the very first run used the wrong key, delete the `.cache/<name>/` it created, then fix the key.
 - `IMMICH_URL` and `IMMICH_API_KEY` are not used with `--profile`; if set, a note says they were ignored.
 - If a profile's key variable is unset, only that profile's own fresh cache is reused, marked `offline: not checked against a key`. This also applies to an accepted account.
 
@@ -411,6 +411,7 @@ Everything runs locally. The userscript talks only to photos.google.com in your 
 - **Export stops with an auth message** — your session token expired; reload the tab and press Export again (it resumes).
 - **Only the first year file downloaded** — allow multiple downloads for photos.google.com.
 - **`Immich rejected the API key (HTTP 403); it needs …`** — the Immich key needs `asset.read` and `user.read`; `albums` also needs `album.read`, `album.create` and `albumAsset.create`.
+- **`same_immich_as says … are one Immich user, but …`** — the two keys belong to different users. Remove the line, or fix the wrong key and delete the cache it created.
 - **`profiles … are the same Immich user`** — usually a key in the wrong variable. Fix it and delete the cache the message names. If it really is one person with two Google accounts, add [`same_immich_as`](#one-person-two-google-accounts).
 - **`Immich answered with a redirect`** — set the URL to the address the server ends up at (often the `https://` one).
 - **Everything is `unmatched`** — compare a known photo in the Probe file and Immich: filename, dimensions and time should agree. A wrong timezone shows as a whole-hour offset; please open an issue with the (redacted) Probe output.
