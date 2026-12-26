@@ -10,7 +10,7 @@ from . import match
 
 GB = 1024 ** 3
 FIELDS = ["year", "decision", "reason", "tier", "file_name", "media_key", "dedup_key",
-          "size", "takes_up_space", "immich_id", "note"]
+          "size", "takes_up_space", "immich_id", "owner", "note"]
 
 
 def inventory_hash(records):
@@ -42,6 +42,11 @@ def summary_text(decisions, header=""):
     out += [line(cols), line(["-" * w for w in widths])] + [line(r) for r in rows]
     out += ["", "quota_GB = trash that frees Google quota; free_GB = trash of items that do not count toward quota.",
             "Everything not marked trash is KEPT. Review near_miss, degraded and many_to_one rows before widening."]
+    borrowed = Counter(d.owner for d in decisions if d.decision == "trash" and d.owner)
+    if borrowed:
+        per = ", ".join(f"{name}: {n}" for name, n in sorted(borrowed.items()))
+        out += ["", f"WARNING: {sum(borrowed.values())} item(s) marked trash rest on a copy in another account ({per}).",
+                "You have no good enough copy of your own: once trashed, you depend on theirs."]
     return "\n".join(out) + "\n"
 
 
@@ -79,7 +84,7 @@ def write_plan(decisions, records, account, scope, outdir, owner):
             continue
         r = rec_by_key.get(d.media_key, {})
         items.append({"dedupKey": d.dedup_key, "mediaKey": d.media_key, "fileName": d.file_name,
-                      "timestamp": r.get("timestamp"), "year": d.year})
+                      "timestamp": r.get("timestamp"), "year": d.year, "owner": d.owner, "immichId": d.immich_id})
     plan = {
         "version": 1,
         "kind": "trash",

@@ -36,7 +36,7 @@ A profile ties **one Google account to one Immich account**.
 | `acceptFrom` | other profile ids whose copy also counts; empty by default |
 | options | exact checksum, only-quota, date tolerance |
 
-- A Google account belongs to exactly one profile. Several profiles may use the same Immich account (one person with two Google accounts). Different Immich servers are fine.
+- A Google account belongs to exactly one profile. Several profiles may use the same Immich account (one person with two Google accounts), but only on purpose: the app asks explicitly before creating a second profile on the same Immich user, and the CLI needs `same_immich_as` in `profiles.ini`. Such links form groups, and a declared link between two different users is refused. Otherwise one person's key in another's profile would silently count the wrong library. Different Immich servers are fine.
 - `/u/N` is **not** an identity: the number shifts when an account signs out. It is only a route to a tab.
 - `acceptFrom` accounts are read with **their own** key and index. Partner sharing is never used as a source.
 - Changing an existing binding means a new profile. A replaced key must resolve to the same Immich user.

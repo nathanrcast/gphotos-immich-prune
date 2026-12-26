@@ -26,11 +26,13 @@ hostPattern(url) → "http://immich.local/*"                       // no port
 4. Accept pasted URLs with a trailing slash, `/api`, or a path; store one normalised form. Refuse URLs with credentials in them.
 5. Errors a person can act on: 401 wrong key, 403 names the missing permission, 413 proxy body limit, unreachable (is this computer on the home network?), certificate problem, permission for the host not granted.
 6. Warn on plain `http://` to a public address.
+7. Refuse redirects (`fetch` with `redirect: 'error'`), so the key is never sent to another host.
 
 ## Guards
 - `ownerId` differs or is missing → not indexed
 - `whoami` ≠ expected user → refuse
 - interrupted refresh → old index stays, and is not marked fresh
+- a redirect is refused; the key never reaches another host
 
 ## Acceptance
 - [ ] Paging tests mirror the Python ones, including repeat and empty-page aborts.

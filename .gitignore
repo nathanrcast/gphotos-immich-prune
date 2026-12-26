@@ -1,5 +1,7 @@
 CLAUDE.local.md
 .cache/
+profiles.ini
+out/
 __pycache__/
 *.pyc
 *.egg-info/

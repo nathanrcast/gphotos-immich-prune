@@ -9,6 +9,8 @@ from . import store
 TIME_TOL_MS = 2000
 NEAR_MISS_MS = 86_400_000
 DURATION_TOL_S = 1.0
+# Keeps that mean "no good enough copy here". Policy keeps are not listed and never reach another account.
+OTHER_ACCOUNT_REASONS = ("unmatched", "near_miss", "degraded", "duration_mismatch", "live_photo_no_video")
 
 
 @dataclass
@@ -31,9 +33,17 @@ class Decision:
     tier: str = ""
     immich_id: str = ""
     note: str = ""
+    owner: str = ""  # label of the other account holding the copy; empty for the person's own
 
     def as_dict(self):
         return asdict(self)
+
+
+@dataclass
+class Other:
+    label: str
+    db: object
+    accepted: bool
 
 
 def parse_tolerance(text):
@@ -133,6 +143,11 @@ def in_immich(db, rec):
     return ""
 
 
+def holds_copy(db, rec):
+    """Stricter than `in_immich`, for another person's library: the same bytes, or a copy good enough to trash on."""
+    return bool(_exact_candidates(db, rec)) or decide_one(db, rec, Options()).decision == "trash"
+
+
 def _base(rec, decision, reason, tier="", immich_id="", note=""):
     return Decision(
         media_key=rec.get("mediaKey", ""), dedup_key=rec.get("dedupKey", ""),
@@ -208,19 +223,42 @@ def decide_one(db, rec, opts):
     return _base(rec, "keep", "unmatched")
 
 
-def decide(db, records, opts=None):
-    opts = opts or Options()
-    out = [decide_one(db, r, opts) for r in records]
+def _across(db, rec, opts, others):
+    own = decide_one(db, rec, opts)
+    if own.reason not in OTHER_ACCOUNT_REASONS:
+        return own
+    for accepted in (True, False):
+        for o in others:
+            if o.accepted is not accepted:
+                continue
+            d = decide_one(o.db, rec, opts)
+            if d.decision != "trash":
+                continue
+            d.owner = o.label
+            if not accepted:
+                d.decision, d.reason = "keep", "other_account"
+                d.note = f"{o.label}'s account holds a good copy; it counts only if accept_from names {o.label}"
+            return d
+    return own
 
-    by_immich = {}
+
+def decide(db, records, opts=None, others=()):
+    """Decide each record against the person's own index, then `others` in the order given (accepted first)."""
+    opts = opts or Options()
+    out = [_across(db, r, opts, others) for r in records]
+
+    # Two labels can stand for one Immich user, so copies are grouped by user, not by label.
+    who = {o.label: store.get_meta(o.db, "immich_user_id") or o.label for o in others}
+    who[""] = store.get_meta(db, "immich_user_id") or ""
+    by_copy = {}
     for d in out:
         if d.decision == "trash":
-            by_immich.setdefault(d.immich_id, []).append(d)
-    for ds in by_immich.values():
+            by_copy.setdefault((who[d.owner], d.immich_id), []).append(d)
+    for ds in by_copy.values():
         if len(ds) > 1:
             for d in ds:
                 d.decision, d.reason = "keep", "many_to_one"
-                d.note = f"{len(ds)} google items map to immich asset {d.immich_id}"
+                d.note = f"{len(ds)} google items map to immich asset {ds[0].immich_id}"
 
     if opts.only_quota:
         for d in out:

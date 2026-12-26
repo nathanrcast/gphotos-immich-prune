@@ -239,7 +239,7 @@ class Refused(Case):
             if req.full_url.endswith("/api/users/me"):
                 raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, None)
             raise AssertionError(req.full_url)
-        return mock.patch("urllib.request.urlopen", urlopen)
+        return mock.patch.object(immich._OPENER, "open", urlopen)
 
     def run_refused(self, *argv):
         with self.forbidden():
@@ -413,12 +413,12 @@ class SwappedByAnotherRun(Case):
     def test_index_invalidated_before_matching(self):
         real = cli._load_inventories
 
-        def invalidate(paths):
+        def invalidate(paths, prof=None):
             db = sqlite3.connect(self.db_path)
             db.execute("DELETE FROM meta WHERE k='immich_indexed_at'")
             db.commit()
             db.close()
-            return real(paths)
+            return real(paths, prof)
 
         with mock.patch.object(cli, "_load_inventories", invalidate):
             self.assert_refused("match", self.inv, "--out", self.out)
@@ -524,7 +524,7 @@ class Secrets(Case):
         def fake(req, timeout=None):
             sent.append(req.get_header("X-api-key"))
             raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, None)
-        return mock.patch("urllib.request.urlopen", fake)
+        return mock.patch.object(immich._OPENER, "open", fake)
 
     def assert_hidden(self, *secrets):
         for s in secrets or (self.SECRET,):
