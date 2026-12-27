@@ -216,6 +216,77 @@ class Matching(unittest.TestCase):
         self.assertEqual((d.decision, d.tier), ("trash", "exact"))
 
 
+class FailClosed(unittest.TestCase):
+    """GX-24: each guard only turns a trash into a keep."""
+    FIRST = dict(mediaKey="g1", dedupKey="x1", fileName="IMG_0001 (1).JPG", timestamp=T - 1000)
+    SECOND = dict(mediaKey="g2", dedupKey="x2", fileName="IMG_0001 (2).JPG")
+
+    def pair(self, first, assets, second=None, **opts):
+        ds = run([rec(**{**self.FIRST, **first}), rec(**{**self.SECOND, **(second or {})})], assets, **opts)
+        return [(d.decision, d.reason) for d in ds]
+
+    def test_policy_kept_record_claims_its_asset(self):
+        for kw, reason in (({"inSharedAlbum": True}, "shared_album"), ({"isOwned": False}, "not_owned"),
+                           ({"isOwned": None}, "unknown_owner"), ({"inSharedAlbum": None}, "unknown_album_info")):
+            self.assertEqual(self.pair(kw, [asset()]), [("keep", reason), ("keep", "many_to_one")])
+
+    def test_degraded_record_claims_its_asset(self):
+        self.assertEqual(self.pair({"size": 9_000_000}, [asset()]),
+                         [("keep", "degraded"), ("keep", "many_to_one")])
+
+    def test_record_with_only_a_smaller_copy_claims_it(self):
+        self.assertEqual(self.pair({"width": 8000, "height": 6000}, [asset()]),
+                         [("keep", "degraded"), ("keep", "many_to_one")])
+
+    def test_ambiguous_tolerance_record_claims_every_fit(self):
+        later = "2020-09-13T20:26:40.000Z"
+        assets = [asset(), asset(id="a2", localDateTime=later, fileCreatedAt=later)]
+        first = {"timestamp": T + 3 * 3_600_000}
+        self.assertEqual(self.pair(first, assets, date_tolerance_ms=86_400_000),
+                         [("keep", "near_miss"), ("keep", "many_to_one")])
+
+    def test_policy_kept_record_claims_in_an_accepted_account(self):
+        own, bob = store.connect(), store.connect()
+        self.addCleanup(own.close)
+        self.addCleanup(bob.close)
+        store.add_asset(bob, asset())
+        records = [rec(**self.FIRST, inSharedAlbum=True), rec(**self.SECOND)]
+        ds = match.decide(own, records, others=[match.Other("bob", bob, True)])
+        self.assertEqual([(d.reason, d.owner) for d in ds], [("shared_album", ""), ("many_to_one", "bob")])
+
+    def test_contested_own_claim_keeps_a_copy_borrowed_from_another_account(self):
+        own, bob = store.connect(), store.connect()
+        self.addCleanup(own.close)
+        self.addCleanup(bob.close)
+        store.add_asset(own, asset(exif={"fileSizeInByte": 100}))
+        early = "2020-09-13T12:26:38.000Z"
+        store.add_asset(bob, asset(id="b1", localDateTime=early, fileCreatedAt=early))
+        records = [rec(**self.FIRST), rec(**{**self.SECOND, "timestamp": T + 1000})]
+        ds = match.decide(own, records, others=[match.Other("bob", bob, True)])
+        self.assertEqual([(d.reason, d.owner) for d in ds], [("many_to_one", "bob"), ("degraded", "")])
+
+    def test_video_asset_without_google_duration_keep(self):
+        video = asset(type="VIDEO", duration="0:00:03.00000")
+        d = one(rec(), [video])
+        self.assertEqual((d.decision, d.reason), ("keep", "duration_mismatch"))
+        self.assertEqual(one(rec(isLivePhoto=True), [{**video, "livePhotoVideoId": "v"}]).decision, "trash")
+
+    def test_unknown_size_of_an_original_photo_keep(self):
+        for r, a in ((rec(size=None), asset()), (rec(), asset(exif={"fileSizeInByte": None})),
+                     (rec(size=None, isOriginalQuality=None), asset())):
+            d = one(r, [a])
+            self.assertEqual((d.decision, d.reason), ("keep", "degraded"))
+        self.assertEqual(one(rec(size=None, isOriginalQuality=False), [asset()]).decision, "trash")
+
+    def test_two_assets_within_tolerance_keep(self):
+        early, late = "2020-09-13T08:00:00.000Z", "2020-09-13T20:00:00.000Z"
+        assets = [asset(id="a1", localDateTime=early, fileCreatedAt=early),
+                  asset(id="a2", localDateTime=late, fileCreatedAt=late)]
+        d = one(rec(), assets, date_tolerance_ms=86_400_000)
+        self.assertEqual((d.decision, d.reason), ("keep", "near_miss"))
+        self.assertEqual(one(rec(), assets[:1], date_tolerance_ms=86_400_000).decision, "trash")
+
+
 class InImmich(unittest.TestCase):
     def _db(self, *assets):
         db = store.connect()

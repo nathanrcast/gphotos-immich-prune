@@ -109,6 +109,13 @@ def _degraded(rec, row):
     return ""
 
 
+def _size_unknown(rec, row):
+    """An original-quality photo can't be proved complete without both sizes. Not part of the candidate sort."""
+    if is_video(rec) or rec.get("isOriginalQuality") is False or (rec.get("size") and row["size"] is not None):
+        return ""
+    return "file size unknown, so the immich copy can't be checked against google's original"
+
+
 def _rows(db, sql, args):
     cur = db.execute(sql, args)
     cols = [c[0] for c in cur.description]
@@ -168,27 +175,39 @@ def _evaluate(rec, row, tier):
             if row["duration_s"] is None or abs(gd - row["duration_s"]) > DURATION_TOL_S:
                 return _base(rec, "keep", "duration_mismatch", tier, row["id"],
                              f"google {gd:.1f}s vs immich {row['duration_s']}")
-        why = _degraded(rec, row)
+        if row["type"] == "VIDEO" and rec.get("duration") is None and not rec.get("isLivePhoto"):
+            return _base(rec, "keep", "duration_mismatch", tier, row["id"],
+                         "immich copy is a video, but google has no duration for this item")
+        why = _degraded(rec, row) or _size_unknown(rec, row)
         if why:
             return _base(rec, "keep", "degraded", tier, row["id"], why)
     return _base(rec, "trash", "matched", tier, row["id"])
 
 
-def decide_one(db, rec, opts):
+def _policy_keep(rec):
     if rec.get("inSharedAlbum") is True:
-        return _base(rec, "keep", "shared_album")
+        return "shared_album"
     if rec.get("isOwned") is not True:
-        return _base(rec, "keep", "not_owned" if rec.get("isOwned") is False else "unknown_owner")
+        return "not_owned" if rec.get("isOwned") is False else "unknown_owner"
     if rec.get("inSharedAlbum") is not False:
-        return _base(rec, "keep", "unknown_album_info")
+        return "unknown_album_info"
     if rec.get("timestamp") is None:
-        return _base(rec, "keep", "no_timestamp")
+        return "no_timestamp"
+    return ""
 
+
+def decide_one(db, rec, opts):
+    reason = _policy_keep(rec)
+    return _base(rec, "keep", reason) if reason else _match(db, rec, opts)[0]
+
+
+def _match(db, rec, opts):
+    """What the index alone says, and the ids of the assets this record may be the source of."""
     if opts.exact_checksum:
         ex = _exact_candidates(db, rec)
         if ex:
             ex.sort(key=lambda r: (not r["live_video_id"], r["id"]))
-            return _evaluate(rec, ex[0], "exact")
+            return _evaluate(rec, ex[0], "exact"), {ex[0]["id"]}
 
     meta, tol, near, smaller = [], [], [], []
     for row in _candidates(db, rec):
@@ -209,18 +228,23 @@ def decide_one(db, rec, opts):
     for group, tier in ((meta, "metadata"), (tol, "metadata_tolerance")):
         if group:
             group.sort(key=lambda x: (bool(_degraded(rec, x[1])), not x[1]["live_video_id"], x[0], x[1]["id"]))
+            if tier == "metadata_tolerance" and len(group) > 1:
+                return (_base(rec, "keep", "near_miss", "", group[0][1]["id"],
+                              f"{len(group)} immich assets fit the date tolerance"),
+                        {row["id"] for _, row in group})
             dec = _evaluate(rec, group[0][1], tier)
             if tier == "metadata_tolerance" and dec.decision == "trash":
                 dec.note = f"date differs by {group[0][0] / 1000:.0f}s (opt-in tolerance)"
-            return dec
+            return dec, {dec.immich_id}
     if smaller:
-        return _base(rec, "keep", "degraded", "metadata", smaller[0]["id"],
-                     "same name and time, but immich copy has lower resolution")
+        return (_base(rec, "keep", "degraded", "metadata", smaller[0]["id"],
+                      "same name and time, but immich copy has lower resolution"),
+                {row["id"] for row in smaller})
     if near:
         near.sort(key=lambda x: x[0])
-        return _base(rec, "keep", "near_miss", "", near[0][1]["id"],
-                     f"same name and dimensions, date differs by {near[0][0] / 1000:.0f}s")
-    return _base(rec, "keep", "unmatched")
+        return (_base(rec, "keep", "near_miss", "", near[0][1]["id"],
+                      f"same name and dimensions, date differs by {near[0][0] / 1000:.0f}s"), set())
+    return _base(rec, "keep", "unmatched"), set()
 
 
 def _across(db, rec, opts, others):
@@ -250,15 +274,20 @@ def decide(db, records, opts=None, others=()):
     # Two labels can stand for one Immich user, so copies are grouped by user, not by label.
     who = {o.label: store.get_meta(o.db, "immich_user_id") or o.label for o in others}
     who[""] = store.get_meta(db, "immich_user_id") or ""
-    by_copy = {}
-    for d in out:
+    # Every record claims what it matches, kept or not: a sibling must not be trashed on the copy of a kept one.
+    claimed, claimants = [set() for _ in records], {}
+    for label, index in [("", db), *((o.label, o.db) for o in others if o.accepted)]:
+        for i, r in enumerate(records):
+            for asset_id in _match(index, r, opts)[1]:
+                claimed[i].add((who[label], asset_id))
+                claimants.setdefault((who[label], asset_id), set()).add(i)
+    # Any contested claim keeps, so losing one account's copy can't move a sibling onto another's.
+    for d, mine in zip(out, claimed):
         if d.decision == "trash":
-            by_copy.setdefault((who[d.owner], d.immich_id), []).append(d)
-    for ds in by_copy.values():
-        if len(ds) > 1:
-            for d in ds:
+            n, asset_id = max((len(claimants[c]), c[1]) for c in mine)
+            if n > 1:
                 d.decision, d.reason = "keep", "many_to_one"
-                d.note = f"{len(ds)} google items map to immich asset {ds[0].immich_id}"
+                d.note = f"{n} google items map to immich asset {asset_id}"
 
     if opts.only_quota:
         for d in out:
