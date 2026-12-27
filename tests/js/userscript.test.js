@@ -33,14 +33,15 @@ function load(indexedDB = fakeIndexedDB()) {
   // respond returns an HTTP status, 'lost' (no reply), 'garbled', 'no body', 'bad payload' or
   // 'empty payload'; reject returns true or an error code
   // albums, links, albumItems: pages of what Google lists; `ext` overrides an fDcn4b reply
-  const tab = { albums: [[]], links: [[]], albumItems: {}, ext: {}, account: ALICE, sent: [], onSleep: null, respond: null, reject: null, confirm: true, asked: [], items: {}, signedOut: false };
+  // raw: replaces a whole reply unless it returns undefined
+  const tab = { albums: [[]], links: [[]], albumItems: {}, ext: {}, account: ALICE, sent: [], onSleep: null, respond: null, reject: null, confirm: true, asked: [], items: {}, signedOut: false, raw: null };
   let who; // answers belong to whoever signed the request
   let asked; // payload of the request being answered
   const answers = {
     lcxiM: () => [[libraryItem(who)], null, null],
     Z5xsfc: () => paged(tab.albums, asked[0], (a) => {
       const ext = [];
-      ext[1] = a.title || a.key; ext[4] = !!a.shared;
+      ext[1] = a.title || a.key; ext[3] = a.count; ext[4] = !!a.shared;
       return [a.key, { 72930366: ext }];
     }),
     F2A0H: () => paged(tab.links, asked[0], (key) => { const l = []; l[6] = key; return l; }),
@@ -86,7 +87,7 @@ function load(indexedDB = fakeIndexedDB()) {
       const refused = tab.reject && tab.reject(rpcid, asked);
       const answer = refused ? [null, null, null, [refused === true ? 3 : refused]]
         : reply === 'empty payload' ? [null, null, null, null]
-          : [reply === 'bad payload' ? '[' : JSON.stringify(answers[rpcid]()), null, null, null];
+          : [reply === 'bad payload' ? '[' : JSON.stringify(tab.raw?.(rpcid, asked) ?? answers[rpcid]()), null, null, null];
       const line = JSON.stringify([['wrb.fr', rpcid, ...answer]]);
       const text = async () => {
         if (reply === 'no body') throw new Error('stream interrupted');
@@ -101,6 +102,7 @@ function load(indexedDB = fakeIndexedDB()) {
 
   const app = {
     indexedDB, page, tab, ...context.__test,
+    advance: (ms) => { waited += ms; },
     log: () => page.textarea().value,
     press: async (label) => { await page.button(label).click(); },
     export: async () => { page.input('year').value = String(YEAR); await app.press('Export'); },
@@ -1128,4 +1130,212 @@ test('Export albums leaves out shared and linked albums', async () => {
   await app.press('Export albums');
   assert.deepStrictEqual(app.page.downloads[0].data.albums.map((a) => a.mediaKey), ['own']);
   assert.deepStrictEqual(app.tab.sent.filter((c) => c.rpcid === 'snAcKc').map((c) => JSON.parse(c.payload)[0]), ['own']);
+});
+
+// ---------- stale state ----------
+
+const DAY = 24 * 3600 * 1000;
+const flag = (app, n = 0) => app.page.downloads[n].data.records[0].inSharedAlbum;
+const meta = (app, k) => app.indexedDB.dump(nameFor(ALICE)).stores.meta.find((m) => m.k === k)?.v;
+const counted = (count, pages) => (tab) => { tab.albums = [[{ key: 'a1', shared: true, count }]]; tab.albumItems.a1 = pages; };
+
+test('membership is unknown when fewer shared items are read than the album holds', async () => {
+  assert.strictEqual(await exported(counted(2, [[other]])), null);
+  assert.strictEqual(await exported(counted(2, [[other], [other]])), false);
+  assert.strictEqual(await exported((tab) => { counted(2, [[other]])(tab); tab.albums[0][0].shared = false; tab.links = [['a1']]; }), null);
+});
+
+test('only code 3 or 5 says a shared link is not an album', async () => {
+  const rejected = (code) => exported((tab) => { tab.links = [['alice-key']]; tab.reject = (rpcid) => rpcid === 'snAcKc' && code; });
+  assert.strictEqual(await rejected(5), true);
+  for (const code of [4, 7, 13, 14, 16]) assert.strictEqual(await rejected(code), null, `code ${code}`);
+});
+
+test('a shared link rejected after its first page leaves membership unknown', async () => {
+  assert.strictEqual(await exported((tab) => {
+    tab.links = [['l1']];
+    tab.albumItems.l1 = [[other], [copy]];
+    tab.reject = (rpcid, asked) => rpcid === 'snAcKc' && asked[1] === 1 && 3;
+  }), null);
+});
+
+for (const [name, setup] of [
+  ['shared link', (tab) => { tab.links = [[undefined]]; }],
+  ['listed album', (tab) => { tab.albums = [[{ key: undefined }]]; }],
+  ['shared album item', sharedAlbum([{ dedupKey: 'y' }])],
+]) {
+  test(`membership is unknown after a ${name} without a mediaKey`, async () => {
+    assert.strictEqual(await exported(setup), null);
+  });
+}
+
+// An export stopped while the shared index is half built.
+async function halfBuilt() {
+  const app = load();
+  app.tab.albums = [[{ key: 'a0', shared: true }, { key: 'a9', shared: true }]];
+  app.tab.respond = (rpcid) => { if (rpcid === 'snAcKc') app.page.button('Stop').click(); };
+  await app.export();
+  app.tab.respond = null;
+  app.tab.albums[0].push({ key: 'a1', shared: true });
+  app.tab.albumItems.a1 = [[same]];
+  return app;
+}
+
+test('a half-built shared index is resumed within an hour and built again after it', async () => {
+  const soon = await halfBuilt();
+  await soon.export();
+  assert.strictEqual(flag(soon), false);
+  const late = await halfBuilt();
+  late.advance(3600 * 1000 + 60000);
+  await late.export();
+  assert.strictEqual(flag(late), true);
+});
+
+test('an export whose shared index another tab replaced stops', async () => {
+  const app = load();
+  const otherTab = await load(app.indexedDB).storeFor(ALICE);
+  sharedAlbum([same])(app.tab);
+  app.tab.respond = (rpcid) => { if (rpcid === 'snAcKc') otherTab.sharedRestart({ startedAt: 1, done: false }); };
+  await app.export();
+  assert.match(app.log(), /another tab replaced the shared-album index/);
+  assert.deepStrictEqual(app.page.downloads, []);
+});
+
+test('keys and state of an old shared index are replaced together', async () => {
+  const app = load();
+  sharedAlbum([same])(app.tab);
+  await app.export();
+  const keys = () => app.indexedDB.dump(nameFor(ALICE)).stores.shared;
+  const before = keys();
+  app.advance(2 * 3600 * 1000);
+  app.indexedDB.failWrites.add('meta');
+  await app.export();
+  assert.match(app.log(), /error: QuotaExceededError/);
+  assert.deepStrictEqual(keys(), before);
+});
+
+test('shared keys another tab empties during the file info are still exported', async () => {
+  const app = load();
+  const otherTab = await load(app.indexedDB).storeFor(ALICE);
+  sharedAlbum([same])(app.tab);
+  app.tab.respond = (rpcid) => { if (rpcid === 'EWgK9e') otherTab.clear('shared'); };
+  await app.export();
+  assert.deepStrictEqual(app.indexedDB.dump(nameFor(ALICE)).stores.shared, []);
+  assert.strictEqual(flag(app), true);
+});
+
+test('a shared index another tab is rebuilding exports as unknown', async () => {
+  const app = load();
+  const otherTab = await load(app.indexedDB).storeFor(ALICE);
+  await app.export();
+  const box = app.page.textarea();
+  let text = box.value;
+  // the other tab writes between "this index is fresh" and the read of its keys
+  Object.defineProperty(box, 'value', {
+    get: () => text,
+    set: (v) => { if (/reusing it\n$/.test(v)) otherTab.sharedRestart({ startedAt: 1, done: false }); text = v; },
+  });
+  await app.export();
+  assert.strictEqual(flag(app, 1), null);
+});
+
+const zipKeys = (app) => app.tab.sent.filter((c) => c.rpcid === 'yCLA7').map((c) => JSON.parse(c.payload)[0].map((k) => k[0]));
+const ten = Array.from({ length: 10 }, (_, i) => `k${i}`);
+async function download(app, gb, first = '') {
+  app.page.input('zip size GB').value = gb;
+  app.page.input('first N zips only (pilot)').value = first;
+  await app.press('Start download');
+}
+
+test('changing the zip size skips no item and repeats none', async () => {
+  const app = load();
+  await app.loadDownloadPlan({ ...downloadPlan(ALICE), downloads: ten.map((mediaKey) => ({ mediaKey, size: 20 * 1024 ** 2 })) });
+  await download(app, '0.05', '1');
+  await download(app, '2');
+  assert.deepStrictEqual(zipKeys(app), [ten.slice(0, 2), ten.slice(2)]);
+});
+
+test('download progress saved as zip numbers is ignored', async () => {
+  const app = load();
+  const p = downloadPlan(ALICE);
+  await app.loadDownloadPlan(p);
+  await (await app.storeFor(ALICE)).metaSet(`dl:${p.createdMs}`, { done: [0] });
+  await download(app, '2');
+  assert.deepStrictEqual(zipKeys(app), [['k1']]);
+});
+
+test('a plan that expired after loading is not started', async () => {
+  const app = await readyToTrash(['k1']);
+  app.advance(8 * DAY);
+  await app.press('Start trash');
+  assert.match(app.log(), /error: plan is older than 7 days/);
+  assert.doesNotMatch(app.log(), /trashing 1 item/);
+  assert.strictEqual(app.page.input('type count to confirm').value, '1');
+  assert.deepStrictEqual(app.tab.sent, []);
+});
+
+test('a plan that expires during a run stops before the next batch', async () => {
+  const app = await readyToTrash(thirty);
+  app.tab.respond = (rpcid) => { if (rpcid === 'XwAOJf') app.advance(8 * DAY); };
+  await app.press('Start trash');
+  assert.strictEqual(sends(app).length, 1);
+  assert.strictEqual(logOf(app).length, 25);
+  assert.match(app.log(), /error: plan is older than 7 days/);
+});
+
+test('one typed count confirms one run', async () => {
+  const app = await readyToTrash(['k1', 'k2', 'k3', 'k4']);
+  app.page.input('first N only (pilot)').value = '2';
+  await trash(app, 2);
+  await app.press('Start trash');
+  assert.strictEqual(sends(app).length, 1);
+  assert.match(app.log(), /type 2 in the confirm box/);
+});
+
+test('an empty library page with a continuation does not end the listing', async () => {
+  const app = load();
+  app.tab.raw = (rpcid, asked) => (rpcid === 'lcxiM' && !asked[0] ? [[], 'next', String(TS + 1000)] : undefined);
+  await app.export();
+  assert.deepStrictEqual(app.page.downloads[0].data.records.map((r) => r.mediaKey), ['alice-key']);
+});
+
+test('empty library pages that do not advance stop the listing', { timeout: 5000 }, async () => {
+  const app = load();
+  app.tab.raw = (rpcid) => {
+    if (rpcid !== 'lcxiM') return undefined;
+    if (calls(app).length > 5) app.page.button('Stop').click();
+    return [[], 'next', null];
+  };
+  await app.export();
+  assert.match(app.log(), /error: Google repeated a page/);
+  assert.strictEqual(meta(app, `list:y${YEAR}`).done, false);
+});
+
+// Exports `n` items; batch info returns names except for the batches in `miss`.
+async function batches(n, miss) {
+  const app = load();
+  const ids = Array.from({ length: n }, (_, i) => `m${String(i).padStart(3, '0')}`);
+  for (const id of ids) app.tab.items[id] = item(id);
+  let batch = 0;
+  app.tab.raw = (rpcid, asked) => {
+    if (rpcid === 'lcxiM') return [ids.map((id) => [id, [null, 1, 1], TS, `${id}-dedup`, 0, null, null, [], {}]), null, null];
+    if (rpcid !== 'EWgK9e') return undefined;
+    const names = !miss.includes(batch++);
+    return [[null, asked[0][0][0].map(([k]) => [k, [null, null, null, names ? `${k}.jpg` : null]])]];
+  };
+  await app.export();
+  assert.ok(app.page.downloads[0].data.records.every((r) => r.fileName === `${r.mediaKey}.jpg`));
+  return { app, batchCalls: batch, itemCalls: calls(app).filter((c) => c === 'fDcn4b').length };
+}
+
+test('one batch without filenames falls back for that batch only', async () => {
+  const { app, batchCalls, itemCalls } = await batches(101, [0]);
+  assert.deepStrictEqual([batchCalls, itemCalls, meta(app, 'infoMode')], [2, 100, undefined]);
+});
+
+test('batch mode is left only after 3 misses in a row', async () => {
+  const apart = await batches(401, [0, 2, 3]);
+  assert.deepStrictEqual([apart.batchCalls, meta(apart.app, 'infoMode')], [5, undefined]);
+  const inARow = await batches(401, [0, 1, 2]);
+  assert.deepStrictEqual([inARow.batchCalls, inARow.itemCalls, meta(inARow.app, 'infoMode')], [3, 401, 'item']);
 });
