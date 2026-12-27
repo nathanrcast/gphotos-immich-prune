@@ -26,6 +26,8 @@ CLI: `python3 -m gphotos_immich_prune {index,match,missing,albums,report,profile
 ## Invariants
 
 - Default is KEEP. Trash needs a positive match; any unknown (album info, owner, filename, dims, duration) keeps.
+- Shared-album index: membership is exported as unknown unless every source was read in full (every entry has a mediaKey, every album item a dedupKey, every listed shared or linked album a numeric item count reached by distinct items). A link to an album that is not listed has no count, so a short read of it can't be noticed. A failed index, or one without `startedAt` (v0.7), is never reused. Only code 3 or 5 on the first page says a shared link is not an album. State and keys are replaced, and read for the export, in one transaction; a save into an index another tab replaced stops the run.
+- A trash plan's age is checked at load, at Start and before each batch; one typed count confirms one run.
 - Index binding: no match against an index whose server or user differs from the current `IMMICH_URL` / key. If `/api/users/me` can't be read, refuse; never guess. Only one of the two variables set is an error; with neither, a fresh index is reused offline and its owner printed. Lookups run inside one read transaction per index that re-checks the binding (`cli._reading_all`).
 - Profiles: a profile's URL and key only ever travel together (never `IMMICH_URL` / `IMMICH_API_KEY`), its index stays with the Immich user of its first refresh, and `--db` can't redirect it. Messages never repeat a `profiles.ini` value that could be a pasted key.
 - A profile's cache stays next to `profiles.ini` and is also pinned to the Google account of the first accepted export. Two profiles on one Immich user (compared by user id, not server) are refused unless `same_immich_as` links them, directly or through other profiles; linked profiles that resolve to different users are refused too (`profiles.check_shared_user`). It compares the keys read in the run with what other caches are bound to. While the profile is unbound (for `missing`, also an accepted account's cache), `match`, `missing`, `albums` and `index` read every set key before binding or writing; afterwards `match` reads all, `missing` own and accepted, `albums` and `index` own only. An unreadable cache of an unrelated profile is a note, except while the profile is unbound and that profile's key told nothing.
@@ -53,7 +55,7 @@ CLI: `python3 -m gphotos_immich_prune {index,match,missing,albums,report,profile
 - Serial RPCs with 350-750 ms jitter; exponential backoff on 429/5xx; auth failure = re-read tokens, then pause for a tab reload.
 - Exact-checksum tier is off unless `--exact-checksum` (dedupKey == SHA-1, confirmed; see Traps).
 - Near-miss dates are reported only; `--date-tolerance` is the opt-in.
-- Batch info `EWgK9e` first; per-item `fDcn4b` fallback when it returns no fileName.
+- Batch info `EWgK9e` first; per-item `fDcn4b` fallback when it returns no fileName: for that batch only, and for the whole account after 3 such batches in a row.
 
 ## Traps
 

@@ -105,6 +105,7 @@ function connection(data, faults) {
       const tx = transaction(data, scope, mode, faults);
       data.queue.push(tx);
       schedule(data);
+      faults.onTransaction();
       return tx;
     },
   };
@@ -114,8 +115,9 @@ function fakeIndexedDB() {
   const dbs = new Map();
   const failWrites = new Set(); // store names
   const failOpen = new Set(); // database names
-  // failRequests: store names whose write requests fail; onWrite(store) runs as one is applied
-  const faults = { failWrites, failRequests: new Set(), onWrite: () => {} };
+  // failRequests: store names whose write requests fail; onWrite(store) runs as one is applied,
+  // onTransaction() as one is queued
+  const faults = { failWrites, failRequests: new Set(), onWrite: () => {}, onTransaction: () => {} };
 
   return {
     faults,

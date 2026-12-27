@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         gphotos-immich-prune
 // @namespace    https://github.com/nathanrcast/gphotos-immich-prune
-// @version      0.7.0
+// @version      0.8.0
 // @description  Export a Google Photos inventory, then move Immich-verified items to Google Trash. Trash from plan is the only action that changes Google; Download from plan only asks Google to build zips.
 // @license      MIT
 // @homepageURL  https://github.com/nathanrcast/gphotos-immich-prune
@@ -336,6 +336,33 @@
       clear: (store) => wrap(os(store, 'readwrite').clear()),
       metaGet: async (k) => { const r = await s.get('meta', k); return r ? r.v : undefined; },
       metaSet: (k, v) => s.putMany('meta', [{ k, v }]),
+      // Another tab may rebuild the shared-album index at any time: these three are atomic.
+      sharedRestart: (st) => write(['shared', 'meta'], (tx) => {
+        tx.objectStore('shared').clear();
+        tx.objectStore('meta').put({ k: 'shared', v: st });
+      }),
+      sharedSave: async (st) => {
+        let replaced = false;
+        try {
+          await write('meta', (tx) => {
+            const o = tx.objectStore('meta');
+            const rq = o.get('shared');
+            rq.onsuccess = () => {
+              replaced = rq.result?.v.startedAt !== st.startedAt;
+              if (replaced) tx.abort();
+              else o.put({ k: 'shared', v: st });
+            };
+          });
+        } catch (e) {
+          if (replaced) throw new Error('another tab replaced the shared-album index; press Export again');
+          throw e;
+        }
+      },
+      sharedRead: async () => {
+        const tx = d.transaction(['meta', 'shared']);
+        const [st, keys] = await Promise.all([wrap(tx.objectStore('meta').get('shared')), wrap(tx.objectStore('shared').getAll())]);
+        return { done: !!st?.v.done, failed: !!st?.v.failed, keys: new Set(keys.map((x) => x.k)) };
+      },
       // Returns the entry the log holds for each key afterwards.
       logSave: (entries) => onLogged(entries.map((e) => e.mediaKey), (o, cur, i) => {
         if (rank(entries[i]) < rank(cur)) return cur;
@@ -434,17 +461,22 @@
   // ---------- shared-album membership ----------
   async function runShared(s) {
     let st = await s.metaGet('shared');
-    if (!st || (st.done && nowMs() - st.finishedAt > SHARED_MAX_AGE_MS)) {
-      await s.clear('shared');
-      st = { albums: [], albumsPageId: null, albumsDone: false, linksPageId: null, linksDone: false, links: [], idx: 0, cursor: null, linkIdx: 0, done: false, failed: false };
-      await s.metaSet('shared', st);
+    // no startedAt: built by v0.7 or earlier, which accepted partial reads
+    if (!st || st.failed || typeof st.startedAt !== 'number' || !(nowMs() - (st.done ? st.finishedAt : st.startedAt) <= SHARED_MAX_AGE_MS)) {
+      st = { startedAt: nowMs(), albums: [], albumsPageId: null, albumsDone: false, linksPageId: null, linksDone: false, links: [], idx: 0, cursor: null, seen: [], linkIdx: 0, done: false, failed: false };
+      await s.sharedRestart(st);
     }
     if (st.done) { log('shared-album index is fresh; reusing it'); return st; }
     log('indexing shared albums and shared links');
-    const save = () => s.metaSet('shared', st);
+    const save = () => s.sharedSave(st);
+    const keyed = (items, what) => {
+      const ok = items.filter((x) => x.mediaKey);
+      if (ok.length < items.length) { st.failed = true; log(`${what} without a mediaKey: membership is unknown`); }
+      return ok;
+    };
     while (!st.albumsDone) {
       const p = await api.albums(st.albumsPageId);
-      st.albums.push(...p.items);
+      st.albums.push(...keyed(p.items, 'album entry'));
       st.albumsPageId = p.nextPageId || null;
       st.albumsDone = !p.nextPageId;
       await save();
@@ -452,41 +484,53 @@
     }
     while (!st.linksDone) {
       const p = await api.links(st.linksPageId);
-      st.links.push(...p.items.filter((l) => l.mediaKey));
+      st.links.push(...keyed(p.items, 'shared link'));
       st.linksPageId = p.nextPageId || null;
       st.linksDone = !p.nextPageId;
       await save();
     }
-    const albumKeys = new Set(st.albums.map((a) => a.mediaKey));
-    const targets = st.albums.filter((a) => a.isShared).map((a) => ({ key: a.mediaKey, authKey: a.authKey, mustWork: true }));
+    const byKey = new Map(st.albums.map((a) => [a.mediaKey, a]));
+    const targets = st.albums.filter((a) => a.isShared).map((a) => ({ key: a.mediaKey, title: a.title, authKey: a.authKey, itemCount: a.itemCount, mustWork: true }));
     for (const l of st.links) {
-      if (!targets.some((t) => t.key === l.mediaKey)) targets.push({ key: l.mediaKey, authKey: null, mustWork: albumKeys.has(l.mediaKey) });
+      if (!targets.some((t) => t.key === l.mediaKey)) targets.push({ key: l.mediaKey, title: byKey.get(l.mediaKey)?.title, authKey: null, itemCount: byKey.get(l.mediaKey)?.itemCount, mustWork: byKey.has(l.mediaKey) });
     }
     st.targets = targets;
     while (st.idx < targets.length) {
       const t = targets[st.idx];
+      const name = t.title ? `"${t.title}"` : `${t.key.slice(0, 8)}...`;
       await s.putMany('shared', [{ k: t.key }]);
       try {
         for (;;) {
           const p = await api.albumItems(t.key, st.cursor, t.authKey);
+          keyed(p.items, 'shared album item');
+          // album items have their own mediaKeys: only the dedupKey ties one to the library
+          if (p.items.some((i) => !i.dedupKey)) { st.failed = true; log(`item without a dedupKey in shared album ${name}: membership is unknown`); }
           await s.putMany('shared', p.items.flatMap((i) => [i.mediaKey, i.dedupKey].filter(Boolean).map((k) => ({ k }))));
+          st.seen = [...new Set([...st.seen, ...p.items.map((i) => i.mediaKey)])];
           st.cursor = p.nextPageId || null;
           await save();
           if (!st.cursor) break;
         }
+        // a link to an album that is not listed has no count to check against
+        if (t.mustWork && !(Number.isFinite(t.itemCount) && st.seen.length >= t.itemCount)) {
+          st.failed = true;
+          log(`shared album ${name}: Google says ${t.itemCount} items, read ${st.seen.length}`);
+        }
       } catch (e) {
-        if (e instanceof RpcRejected && !t.mustWork) { log(`link key ${t.key.slice(0, 8)}... is not an album; kept as a shared item key`); st.cursor = null; }
-        else if (e instanceof RpcRejected) { st.failed = true; log(`shared album ${t.key.slice(0, 8)}... could not be read: ${e.message}`); st.cursor = null; }
+        // only an invalid or unknown id on the first page says the link is not an album
+        if (e instanceof RpcRejected && !t.mustWork && !st.cursor && (e.code === 3 || e.code === 5)) { log(`link key ${t.key.slice(0, 8)}... is not an album; kept as a shared item key`); st.cursor = null; }
+        else if (e instanceof RpcRejected) { st.failed = true; log(`shared album ${name} could not be read: ${e.message}`); st.cursor = null; }
         else throw e;
       }
       st.idx++;
+      st.seen = [];
       await save();
       log(`shared sources scanned: ${st.idx}/${targets.length}`);
     }
     st.done = true;
     st.finishedAt = nowMs();
     await save();
-    log(st.failed ? 'shared-album index INCOMPLETE: membership will be exported as unknown (kept)' : 'shared-album index complete');
+    log(st.failed ? 'shared-album index INCOMPLETE' : 'shared-album index complete');
     return st;
   }
 
@@ -497,9 +541,11 @@
     if (st.done) { log(`listing for ${scope.key} already done (${st.n} items)`); return; }
     const lowTs = scope.lo - 2 * 86400000;
     log(st.n ? `resuming listing at ${new Date(st.ts).toISOString().slice(0, 10)} (${st.n} items so far)` : 'listing library');
+    const emptyPages = new Set();
     for (;;) {
       const p = await api.library(st.pageId, st.ts, 500);
-      if (!p.items.length) { st.done = true; await s.metaSet(mk, st); break; }
+      if (!p.items.length && !p.nextPageId) { st.done = true; await s.metaSet(mk, st); break; }
+      if (!p.items.length && emptyPages.add(st.pageId).has(p.nextPageId)) throw new Error('Google repeated a page; listing is not advancing');
       const recs = p.items.filter((r) => r.mediaKey && r.timestamp != null && r.timestamp >= lowTs).map((r) => {
         r.infoDone = false; return r;
       });
@@ -521,9 +567,10 @@
   async function runInfo(s, scope) {
     const all = (await s.all('records')).filter((r) => inScope(r, scope) && !r.infoDone);
     if (!all.length) { log('file info already complete'); return; }
-    let mode = (await s.metaGet('infoMode')) || 'batch';
+    let mode = (await s.metaGet('infoMode2')) || 'batch';
     log(`file info for ${all.length} items (mode ${mode})`);
     let done = 0;
+    let misses = 0;
     const retry = [];
     const infoItem = async (r) => {
       try {
@@ -544,9 +591,10 @@
         const res = await api.bulkInfo(chunk.map((r) => r.mediaKey));
         const by = new Map(res.items.map((x) => [x.mediaKey, x]));
         const got = chunk.filter((r) => by.get(r.mediaKey) && by.get(r.mediaKey).fileName);
-        if (!got.length) {
-          log('batch info EWgK9e returned no fileName; falling back to per-item fDcn4b (slow, run overnight)');
-          mode = 'item'; await s.metaSet('infoMode', mode);
+        misses = got.length ? 0 : misses + 1;
+        if (misses >= 3) {
+          log('batch info EWgK9e returned no fileName 3 times in a row; falling back to per-item fDcn4b (slow, run overnight)');
+          mode = 'item'; await s.metaSet('infoMode2', mode);
           continue;
         }
         retry.push(...chunk.filter((r) => !got.includes(r)));
@@ -581,9 +629,10 @@
     const t = readTokens();
     const s = await ensureAccount(t);
     await runListing(s, scope);
-    const shared = await runShared(s);
+    await runShared(s);
+    // read now: by the end of runInfo another tab may have emptied the index
+    const shared = await s.sharedRead();
     await runInfo(s, scope);
-    const sharedKeys = new Set((await s.all('shared')).map((x) => x.k));
     const recs = (await s.all('records')).filter((r) => inScope(r, scope));
     const years = new Map();
     for (const r of recs) {
@@ -592,7 +641,7 @@
         width: r.width, height: r.height, duration: r.duration, fileName: r.fileName || null, size: r.size ?? null,
         takesUpSpace: r.takesUpSpace ?? null, isOwned: r.isOwned, isLivePhoto: r.isLivePhoto,
         isOriginalQuality: r.isOriginalQuality ?? null,
-        inSharedAlbum: shared.failed || !shared.done ? null : (sharedKeys.has(r.mediaKey) || sharedKeys.has(r.dedupKey)),
+        inSharedAlbum: shared.failed || !shared.done ? null : (shared.keys.has(r.mediaKey) || shared.keys.has(r.dedupKey)),
       };
       const y = yearOf(r);
       if (!years.has(y)) years.set(y, []);
@@ -604,6 +653,7 @@
         count: records.length, records });
     }
     log(`export finished: ${recs.length} items in ${years.size} file(s). Compare the count with Google's for that year.`);
+    if (shared.failed || !shared.done) log('WARNING: the shared-album index is not complete, so album membership is unknown and `match` will keep every item of this export. Press Export again to rebuild it. If this repeats, the album named above is the cause.');
   }
 
   // ---------- album export (read-only) ----------
@@ -783,7 +833,7 @@
     const s = await ensureAccount(t);
     if (!p || p.version !== 1 || (p.kind !== undefined && p.kind !== 'trash') || !Array.isArray(p.items) || !p.account || !p.createdMs) throw new Error('not a valid plan.json');
     if (typeof p.immich?.userId !== 'string' || !p.immich.userId) throw new Error('plan has no Immich owner: it was made by an older CLI and may rest on a partner\'s copy. Update the CLI and run `match` again');
-    if (nowMs() - p.createdMs > PLAN_MAX_AGE_MS) throw new Error('plan is older than 7 days; run `match` again');
+    checkPlanAge(p);
     if (p.account !== t.account) throw new Error('plan is for a different Google account; refusing');
     plan = p;
     const entries = await s.all('trashlog');
@@ -804,6 +854,11 @@
     log(`Check that ${immichAccount(p)} is the right Immich account, type the number of items to trash in the confirm box, then press "Start trash".`);
   }
 
+  function checkPlanAge(p) {
+    if (!Number.isFinite(p.createdMs)) throw new Error('plan has no valid creation time; run `match` again');
+    if (p.createdMs - nowMs() > 24 * 3600 * 1000) throw new Error('plan is dated in the future; check the clock and run `match` again');
+    if (nowMs() - p.createdMs > PLAN_MAX_AGE_MS) throw new Error('plan is older than 7 days; run `match` again');
+  }
   const immichAccount = (p) => String(p.immich.userName || `user ${p.immich.userId}`);
   // `owner` names another person whose Immich copy an item rests on.
   function borrowed(p) {
@@ -909,11 +964,13 @@
   async function doTrash() {
     if (!plan) throw new Error('load a plan first');
     const p = plan; // a file picked during the run must not swap it
+    checkPlanAge(p);
     const n = trashTarget();
     if (String(ui.confirm.value).trim() !== String(n)) throw new Error(`type ${n} in the confirm box to proceed (Immich account of this plan: ${immichAccount(p)})`);
     const t = readTokens();
     const s = await ensureAccount(t);
     if (t.account !== p.account) throw new Error('account changed since the plan was loaded');
+    ui.confirm.value = ''; // one typed count confirms one run
     const todo = p.pending.slice(0, n);
     log(`trashing ${todo.length} item(s) in batches of up to ${TRASH_BATCH}; items go to Google Trash only`);
     const book = trashBook(s, p);
@@ -922,6 +979,7 @@
     try {
       for (let i = 0; i < todo.length; i += TRASH_BATCH) {
         checkStop();
+        checkPlanAge(p);
         const go = [];
         for (const it of todo.slice(i, i + TRASH_BATCH)) {
           const why = await recheck(it);
@@ -1001,19 +1059,18 @@
     const t = readTokens();
     const s = await ensureAccount(t);
     if (t.account !== p.account) throw new Error('account changed since the plan was loaded');
-    const chunks = chunkPlan(p.downloads, dlZipBytes());
+    const mk = `dl:${p.createdMs}`;
+    // finished items, not zip numbers: the zips change with the zip size
+    const finished = new Set((await s.metaGet(mk))?.keys);
+    const chunks = chunkPlan(p.downloads.filter((x) => !finished.has(x.mediaKey)), dlZipBytes());
     const pilot = parseInt(ui.dlFirstN.value, 10);
     const last = pilot > 0 ? Math.min(pilot, chunks.length) : chunks.length;
-    const mk = `dl:${p.createdMs}`;
-    const prog = (await s.metaGet(mk)) || { done: [] };
-    const doneSet = new Set(prog.done);
     const entries = [];
-    log(`downloading ${last} of ${chunks.length} zip(s); ${doneSet.size} already done. Download only creates a zip; nothing in Google changes.`);
+    log(`downloading ${last} of ${chunks.length} remaining zip(s); ${finished.size} item(s) already done. Download only creates a zip; nothing in Google changes.`);
     try {
       let started = false;
       for (let i = 0; i < last; i++) {
         checkStop();
-        if (doneSet.has(i)) continue;
         if (started) { log(`waiting ${DL_GAP_MS / 1000}s before the next zip`); await interruptibleSleep(DL_GAP_MS); }
         started = true;
         const keys = chunks[i].map((x) => x.mediaKey);
@@ -1031,8 +1088,8 @@
         document.body.appendChild(fr);
         setTimeout(() => fr.remove(), 10 * 60 * 1000);
         e.status = 'triggered';
-        doneSet.add(i);
-        await s.metaSet(mk, { done: [...doneSet] });
+        keys.forEach((k) => finished.add(k));
+        await s.metaSet(mk, { keys: [...finished] });
         log(`zip ${i + 1}/${chunks.length}: ${keys.length} items, ${e.fileName || '?'} (${e.size != null ? (e.size / 1024 ** 3).toFixed(2) + ' GB' : 'size unknown'}); download triggered`);
       }
     } finally {
