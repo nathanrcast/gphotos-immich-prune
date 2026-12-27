@@ -49,7 +49,7 @@ Keep (never in plan), with reason in the report:
 Trash only if an Immich asset matches, is not trashed/offline, and is at least as good:
 1. **exact** — `dedupKey` decodes to the same SHA-1 as Immich `checksum` (only if the probe confirms the equivalence; otherwise this tier is disabled).
 2. **metadata** — exact filename (case-insensitive, ignoring Google's `(1)` suffix) + same capture instant (compare local wall-clock ±2 s, tolerate tz-less Immich files) + same dimensions (or swapped for rotation).
-- Immich resolution or size below Google's original → keep (`degraded`). Google live photo whose Immich match lacks `livePhotoVideoId` → keep (trash removes both halves). Several Google items mapping to one Immich asset → keep all but report them, counting items kept for other reasons. Unknown size of an original photo, an Immich video for an item without a duration, or several assets within `--date-tolerance` → keep.
+- Immich resolution or size below Google's original → keep (`degraded`). Google live photo whose Immich match lacks `livePhotoVideoId` → keep (trash removes both halves). Several Google items mapping to one Immich asset → keep all but report them, counting items kept for other reasons or outside the date scope. Unknown size of an original photo, an Immich video for an item without a duration, or several assets within `--date-tolerance` → keep.
 
 `plan.json` carries the inventory hash, creation time and the dedupKey/mediaKey/fileName per item; the userscript refuses a plan older than 7 days or from a different account.
 
