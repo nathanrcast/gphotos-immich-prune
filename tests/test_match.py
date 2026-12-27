@@ -265,6 +265,71 @@ class FailClosed(unittest.TestCase):
         ds = match.decide(own, records, others=[match.Other("bob", bob, True)])
         self.assertEqual([(d.reason, d.owner) for d in ds], [("many_to_one", "bob"), ("degraded", "")])
 
+    def test_missing_or_differing_field_is_a_wildcard_for_claims(self):
+        kept = {"inSharedAlbum": True}
+        for kw in ({"fileName": None}, {"fileName": ""}, {"timestamp": None}, {"width": None}, {"height": None},
+                   {"width": 3000, "height": 2250}, {"width": 1920, "height": 1080}):
+            self.assertEqual(self.pair({**kept, **kw}, [asset()])[1], ("keep", "many_to_one"), kw)
+
+    def test_wildcard_claims_are_bounded(self):
+        hour = 3_600_000
+        for kw in ({"fileName": None, "timestamp": None}, {"fileName": None, "timestamp": T + hour},
+                   {"width": None, "timestamp": T + hour}, {"timestamp": None, "fileName": "OTHER.JPG"}):
+            self.assertEqual(self.pair({"inSharedAlbum": True, **kw}, [asset()])[1], ("trash", "matched"), kw)
+
+    def test_wildcard_window_follows_the_tolerance(self):
+        for kw in ({"fileName": None}, {"width": None}):
+            first = {"inSharedAlbum": True, "timestamp": T + 3 * 3_600_000, **kw}
+            self.assertEqual(self.pair(first, [asset()], date_tolerance_ms=86_400_000)[1],
+                             ("keep", "many_to_one"), kw)
+
+    def test_nameless_record_claims_by_wall_clock_or_utc(self):
+        for a in (asset(fileCreatedAt="2020-09-13T02:00:00.000Z"), asset(localDateTime="2020-09-13T02:00:00.000Z")):
+            self.assertEqual(self.pair({"fileName": None, "inSharedAlbum": True}, [a],
+                                       second={"timestamp": T})[1], ("keep", "many_to_one"))
+
+    def test_several_smaller_copies_are_all_claimed(self):
+        def at(asset_id, sec):
+            iso = f"2020-09-13T12:26:{sec}Z"
+            return asset(id=asset_id, localDateTime=iso, fileCreatedAt=iso)
+
+        ds = self.pair({"timestamp": T, "width": 8000, "height": 6000}, [at("a1", "38.500"), at("a2", "41.500")],
+                       second={"timestamp": T + 1500})
+        self.assertEqual(ds, [("keep", "degraded"), ("keep", "many_to_one")])
+
+    def test_ambiguous_tolerance_claim_is_not_only_the_nearest(self):
+        later = "2020-09-13T20:26:40.000Z"
+        assets = [asset(), asset(id="a2", localDateTime=later, fileCreatedAt=later)]
+        ds = self.pair({"timestamp": T + 3 * 3_600_000}, assets, second={"timestamp": T + 8 * 3_600_000},
+                       date_tolerance_ms=86_400_000)
+        self.assertEqual(ds, [("keep", "near_miss"), ("keep", "many_to_one")])
+
+    def test_policy_kept_record_claims_in_the_exact_tier(self):
+        digest = "AAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        ds = self.pair({"dedupKey": digest, "fileName": "OTHER.JPG", "inSharedAlbum": True}, [asset()],
+                       exact_checksum=True)
+        self.assertEqual(ds, [("keep", "shared_album"), ("keep", "many_to_one")])
+
+    def test_unaccepted_account_claims_nothing(self):
+        own, bob = store.connect(), store.connect()
+        self.addCleanup(own.close)
+        self.addCleanup(bob.close)
+        for i, sec in (("a1", "38.500"), ("a2", "41.500")):
+            iso = f"2020-09-13T12:26:{sec}Z"
+            store.add_asset(own, asset(id=i, localDateTime=iso, fileCreatedAt=iso))
+        store.add_asset(bob, asset())
+        records = [rec(**{**self.FIRST, "timestamp": T - 1500}), rec(**{**self.SECOND, "timestamp": T + 1500})]
+        ds = match.decide(own, records, others=[match.Other("bob", bob, False)])
+        self.assertEqual([d.decision for d in ds], ["trash", "trash"])
+
+    def test_asset_of_unknown_type_without_google_duration_keep(self):
+        d = one(rec(), [asset(type=None)])
+        self.assertEqual((d.decision, d.reason), ("keep", "duration_mismatch"))
+
+    def test_video_size_is_not_required(self):
+        video = asset(type="VIDEO", duration="0:00:10.00000", exif={"fileSizeInByte": None})
+        self.assertEqual(one(rec(duration=10_000, size=None), [video]).decision, "trash")
+
     def test_video_asset_without_google_duration_keep(self):
         video = asset(type="VIDEO", duration="0:00:03.00000")
         d = one(rec(), [video])

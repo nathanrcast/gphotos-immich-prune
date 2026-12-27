@@ -13,7 +13,7 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from gphotos_immich_prune import albums, cli, immich, match, store  # noqa: E402
-from tests.test_match import asset, rec  # noqa: E402
+from tests.test_match import T, asset, rec  # noqa: E402
 
 URL = "http://immich.local:2283"
 ALICE = ("alice-id", "Alice")
@@ -195,6 +195,29 @@ class ExportDateAndScope(Case):
                 self.cli(cmd, self.inv, "--year", "2020", "--to", "2020-03-01", "--out", self.out)
             self.assertEqual(caught.exception.code, 2)
         self.assertFalse(os.path.exists(self.out))
+
+    def test_record_outside_the_range_still_claims(self):
+        kept = rec(mediaKey="g1", dedupKey="x1", timestamp=T - 1000, inSharedAlbum=True)
+        day = 86_400_000
+        midnight = T - T % day + day
+        iso = datetime.fromtimestamp((midnight - 1000) / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        self.api.timeline["alice-key"] = [[owned(ALICE, "a1", localDateTime=iso, fileCreatedAt=iso)]]
+        path = self.write("i.json", {"account": "g", "records": [
+            {**kept, "timestamp": midnight - 1000}, rec(mediaKey="g2", dedupKey="x2", timestamp=midnight)]})
+        first = datetime.fromtimestamp(midnight / 1000, timezone.utc).strftime("%Y-%m-%d")
+        self.assertEqual(self.cli("match", path, "--from", first, "--out", self.out), 0)
+        self.assertEqual(self.json_out("plan.json")["items"], [])
+        self.assertIn("many_to_one", self.report())
+        self.assertNotIn("g1", self.report())
+
+    def test_date_range_edges(self):
+        start = T - T % 86_400_000  # 2020-09-13T00:00
+        records = [rec(mediaKey=k, timestamp=t) for k, t in
+                   (("before", start - 1), ("first", start), ("last", start + 86_400_000 - 1),
+                    ("after", start + 86_400_000))]
+        path = self.write("i.json", {"account": "g", "records": records})
+        self.cli("match", path, "--from", "2020-09-13", "--to", "2020-09-13", "--out", self.out)
+        self.assertEqual(sorted(row.split(",")[5] for row in self.report().splitlines()[1:]), ["first", "last"])
 
     def test_date_range_is_local_time(self):
         [path] = self.export(None)  # 12:26 UTC on the 13th is 00:26 local on the 14th

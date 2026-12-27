@@ -306,7 +306,10 @@ def cmd_match(args):
     family = _Family(prof, everyone, everyone.values(), [prof] if prof else [])
     verified = _ensure_index(db, args, prof, family)
     records, account = _load_inventories(args.inventory, prof)
-    records, scope = _scope_filter(records, args)
+    loaded = records
+    records, scope = _scope_filter(loaded, args)
+    scoped = {id(r) for r in records}
+    unscoped = [r for r in loaded if id(r) not in scoped]
     exported_at, warnings = _export_age(args.inventory)
     if prof:
         profiles.bind_google(db, prof)
@@ -316,7 +319,7 @@ def cmd_match(args):
     )
     others, skipped = _others(args, prof, family)
     with _reading_all(db, verified, others) as owner:
-        decisions = match.decide(db, records, opts, [o for o, _ in others])
+        decisions = match.decide(db, records, opts, [o for o, _ in others], unscoped)
         label, count = _owner_label(db), store.immich_count(db)
         if prof and not prof.key():
             label += " (offline: not checked against a key)"
