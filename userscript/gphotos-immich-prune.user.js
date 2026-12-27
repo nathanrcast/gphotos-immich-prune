@@ -490,20 +490,21 @@
       await save();
     }
     const byKey = new Map(st.albums.map((a) => [a.mediaKey, a]));
-    const targets = st.albums.filter((a) => a.isShared).map((a) => ({ key: a.mediaKey, authKey: a.authKey, itemCount: a.itemCount, mustWork: true }));
+    const targets = st.albums.filter((a) => a.isShared).map((a) => ({ key: a.mediaKey, title: a.title, authKey: a.authKey, itemCount: a.itemCount, mustWork: true }));
     for (const l of st.links) {
-      if (!targets.some((t) => t.key === l.mediaKey)) targets.push({ key: l.mediaKey, authKey: null, itemCount: byKey.get(l.mediaKey)?.itemCount, mustWork: byKey.has(l.mediaKey) });
+      if (!targets.some((t) => t.key === l.mediaKey)) targets.push({ key: l.mediaKey, title: byKey.get(l.mediaKey)?.title, authKey: null, itemCount: byKey.get(l.mediaKey)?.itemCount, mustWork: byKey.has(l.mediaKey) });
     }
     st.targets = targets;
     while (st.idx < targets.length) {
       const t = targets[st.idx];
+      const name = t.title ? `"${t.title}"` : `${t.key.slice(0, 8)}...`;
       await s.putMany('shared', [{ k: t.key }]);
       try {
         for (;;) {
           const p = await api.albumItems(t.key, st.cursor, t.authKey);
           keyed(p.items, 'shared album item');
           // album items have their own mediaKeys: only the dedupKey ties one to the library
-          if (p.items.some((i) => !i.dedupKey)) { st.failed = true; log('shared album item without a dedupKey: membership is unknown'); }
+          if (p.items.some((i) => !i.dedupKey)) { st.failed = true; log(`item without a dedupKey in shared album ${name}: membership is unknown`); }
           await s.putMany('shared', p.items.flatMap((i) => [i.mediaKey, i.dedupKey].filter(Boolean).map((k) => ({ k }))));
           st.seen = [...new Set([...st.seen, ...p.items.map((i) => i.mediaKey)])];
           st.cursor = p.nextPageId || null;
@@ -513,12 +514,12 @@
         // a link to an album that is not listed has no count to check against
         if (t.mustWork && !(Number.isFinite(t.itemCount) && st.seen.length >= t.itemCount)) {
           st.failed = true;
-          log(`shared album ${t.key.slice(0, 8)}...: Google says ${t.itemCount} items, read ${st.seen.length}`);
+          log(`shared album ${name}: Google says ${t.itemCount} items, read ${st.seen.length}`);
         }
       } catch (e) {
         // only an invalid or unknown id on the first page says the link is not an album
         if (e instanceof RpcRejected && !t.mustWork && !st.cursor && (e.code === 3 || e.code === 5)) { log(`link key ${t.key.slice(0, 8)}... is not an album; kept as a shared item key`); st.cursor = null; }
-        else if (e instanceof RpcRejected) { st.failed = true; log(`shared album ${t.key.slice(0, 8)}... could not be read: ${e.message}`); st.cursor = null; }
+        else if (e instanceof RpcRejected) { st.failed = true; log(`shared album ${name} could not be read: ${e.message}`); st.cursor = null; }
         else throw e;
       }
       st.idx++;
@@ -652,7 +653,7 @@
         count: records.length, records });
     }
     log(`export finished: ${recs.length} items in ${years.size} file(s). Compare the count with Google's for that year.`);
-    if (shared.failed || !shared.done) log('WARNING: the shared-album index is not complete, so album membership is unknown and `match` will keep every item of this export. Press Export again to rebuild it.');
+    if (shared.failed || !shared.done) log('WARNING: the shared-album index is not complete, so album membership is unknown and `match` will keep every item of this export. Press Export again to rebuild it. If this repeats, the album named above is the cause.');
   }
 
   // ---------- album export (read-only) ----------

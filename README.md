@@ -85,7 +85,7 @@ python3 -m gphotos_immich_prune --help        # run from the checkout
 # or: pip install .   →   gphotos-immich-prune --help
 ```
 
-**Upgrading:** `plan.json` files made by earlier versions may rest on a partner's copy, because partner assets shared into your timeline counted as yours. Update the CLI (`git pull`) as well as the userscript, which updates itself, then re-run `match`. The userscript refuses a trash plan without an Immich owner, as older CLIs wrote them. It shows which Immich account a plan was checked against: read that before typing the count.
+**Upgrading:** `plan.json` files made by earlier versions may rest on a partner's copy, because partner assets shared into your timeline counted as yours. Update the CLI (`git pull`) as well as the userscript, which updates itself, reload every open Google Photos tab, then re-run `match`. The userscript refuses a trash plan without an Immich owner, as older CLIs wrote them. It shows which Immich account a plan was checked against: read that before typing the count.
 
 **Immich API key** — Immich → Account Settings → API Keys → New key, grant only `asset.read` and `user.read` (plus the ones listed under [Copy albums to Immich](#copy-albums-to-immich) if you use it). Then:
 
