@@ -20,27 +20,28 @@ Found in a review, reproduced with stubs:
 `userscript/gphotos-immich-prune.user.js`, `tests/js/userscript.test.js`, `README.md`, `AGENTS.md`
 
 ## Tasks
-1. Shared index: unknown when fewer items are read than the album holds; only code 3 or 5 on the first page means "this link is not an album"; an album, link or item entry without a mediaKey means unknown.
-2. A half-built index older than an hour is built again.
+1. Shared index: unknown when fewer distinct items are read than a listed album holds, or its count is not a number; only code 3 or 5 on the first page means "this link is not an album"; an album, link or item entry without a mediaKey, or an album item without a dedupKey, means unknown. Links to albums that are not listed have no count.
+2. A half-built index older than an hour is built again, and so is a failed one, or one without `startedAt` (v0.7). An export whose index is not complete says so in the log.
 3. Index state and keys are read in one transaction right after indexing, and must be done. So that this holds across tabs, the old index is cleared together with writing the new state, and a tab whose index was replaced stops.
 4. Download progress is a list of finished mediaKeys; items are filtered by it, then split into zips. Progress saved as zip numbers is ignored.
-5. The plan age is checked at Start and before each batch.
+5. The plan age is checked at Start and before each batch; a creation time that is not a number, or more than a day ahead, is refused.
 6. The confirm box is cleared when a trash run starts.
-7. An empty library page with a continuation does not finish the listing; a repeated one is an error.
-8. A batch without filenames is looked up per item; the account switches to per-item mode after 3 in a row.
+7. An empty library page with a continuation does not finish the listing; any repeat among empty pages is an error.
+8. A batch without filenames is looked up per item; the account switches to per-item mode after 3 in a row. The mode saved by v0.7 is ignored.
 
 ## Guards
-- fewer items than the album's count, also through a shared link
+- fewer distinct items than the album's count, also through a shared link; a count that is not a number; counted per album
+- album item without a dedupKey
 - rejection codes other than 3 and 5, and any rejection after the first page
 - link, album or item entry without a mediaKey
-- half-built index older than an hour
+- half-built index older than an hour; failed index; index without `startedAt`
 - index replaced by another tab: clear and new state in one transaction, saves refused
-- keys read before the file info; an index that is not done
+- keys read before the file info; keys and state in separate transactions; an index that is not done; the warning
 - download progress by mediaKey; old zip numbers ignored
-- plan age at Start; plan age before each batch
+- plan age at Start; plan age before each batch; creation time not a number; future date
 - confirm box cleared
-- empty page with a continuation; repeated empty page
-- one missed batch; three in a row
+- empty page with a continuation; repeated and alternating empty pages
+- one missed batch; three in a row; mode saved by v0.7
 
 ## Acceptance
 - [x] Each guard, removed on its own, fails a test.

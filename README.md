@@ -116,7 +116,7 @@ Shared-album items carry different internal keys from the same items in your lib
 
 Fill the scope — a **year** (e.g. `2015`) or a **from/to** date range — and press **Export**. Leaving the scope blank exports everything.
 
-Export lists the library, builds the shared-album/shared-link index, collects filename, size, quality and "counts against storage" for each item, and downloads `google-inventory-alice-<year>.json`. Progress is saved in IndexedDB: if you **Stop**, reload, or the laptop sleeps, press Export again with the same scope and it resumes. A shared-album index is reused, or a half-built one resumed, for one hour; after that it is built again. If it can't be read completely, every item is exported with unknown membership, which `match` keeps. **Reset saved progress** clears it for the account the tab is signed in to. If that account's trash log has entries, it is downloaded first and you are asked to confirm you have the file; Cancel keeps everything.
+Export lists the library, builds the shared-album/shared-link index, collects filename, size, quality and "counts against storage" for each item, and downloads `google-inventory-alice-<year>.json`. Progress is saved in IndexedDB: if you **Stop**, reload, or the laptop sleeps, press Export again with the same scope and it resumes. A shared-album index is reused, or a half-built one resumed, for one hour; after that it is built again. If it can't be read completely, every item is exported with unknown membership, which `match` keeps; the log warns about it, and the next Export builds the index again. **Reset saved progress** clears it for the account the tab is signed in to. If that account's trash log has entries, it is downloaded first and you are asked to confirm you have the file; Cancel keeps everything.
 
 ### 2. Match (the dry run)
 
@@ -151,7 +151,7 @@ total  1842   1512        12        103            61        154      7.84     0
 4. Check those items in Google Photos → Trash and confirm your shared albums are intact.
 5. Clear the pilot field and run the rest of the plan.
 
-Each batch (at most 25) is re-checked live first; anything now in a shared album, not owned, renamed or with a changed key is skipped. A `trash-log-alice.json` with every trashed key is downloaded (also via **Download log**). A run that stops early downloads nothing, but what it did is saved: use **Download log**. Plans older than 7 days, or made for a different Google account, are refused — re-export and re-match instead. The age is checked again at Start and before each batch.
+Each batch (at most 25) is re-checked live first; anything now in a shared album, not owned, renamed or with a changed key is skipped. A `trash-log-alice.json` with every trashed key is downloaded (also via **Download log**). A run that stops early downloads nothing, but what it did is saved: use **Download log**. Plans older than 7 days, or made for a different Google account, are refused — re-export and re-match instead. The age is checked again at Start and before each batch, and a plan without a creation time, or dated more than a day ahead, is refused.
 
 ### Several Google accounts in one browser
 
