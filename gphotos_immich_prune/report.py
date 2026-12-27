@@ -76,7 +76,7 @@ def write_outputs(decisions, outdir, header="", seed=None):
     return text
 
 
-def write_plan(decisions, records, account, scope, outdir, owner):
+def write_plan(decisions, records, account, scope, outdir, owner, exported_at=None):
     rec_by_key = {r.get("mediaKey"): r for r in records}
     items = []
     for d in decisions:
@@ -91,6 +91,7 @@ def write_plan(decisions, records, account, scope, outdir, owner):
         "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "createdMs": int(time.time() * 1000),
         "account": account,
+        "exportedAt": exported_at,
         "immich": owner,
         "scope": scope,
         "inventoryHash": inventory_hash(records),

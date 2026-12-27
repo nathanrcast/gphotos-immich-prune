@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from . import albums, immich, match, profiles, report, store
 
 DEFAULT_DB = os.path.join(".cache", "prune.db")
+MAX_EXPORT_AGE_MS = 7 * 86_400_000
 
 
 _opened = []
@@ -50,6 +51,24 @@ def _load_inventories(paths, prof=None):
     if len(accounts) > 1:
         raise SystemExit("inventories are from different Google accounts; match them separately")
     return records, (accounts.pop() if accounts else None)
+
+
+def _export_age(paths):
+    """(oldest `exportedAt` of the inventories, or None if one lacks it; warnings)."""
+    stamps, warnings = [], []
+    now = datetime.now(timezone.utc).timestamp() * 1000
+    for path in paths:
+        with open(path) as fh:
+            value = json.load(fh).get("exportedAt")
+        ms = store._parse_iso_ms(value)
+        if ms is None:
+            warnings.append(f"WARNING: {path} has no export date; it may be stale. Export again before trashing.")
+        else:
+            stamps.append((ms, value))
+            if now - ms > MAX_EXPORT_AGE_MS:
+                warnings.append(f"WARNING: {path} was exported more than 7 days ago ({value}); albums and sharing "
+                                "may have changed. Export again before trashing.")
+    return (min(stamps)[1] if len(stamps) == len(paths) else None), warnings
 
 
 def _setup(args):
@@ -272,8 +291,8 @@ def _scope_filter(records, args):
     elif args.date_from or args.date_to:
         lo = _parse_date(args.date_from) if args.date_from else None
         hi = _parse_date(args.date_to, end=True) if args.date_to else None
-        records = [r for r in records if r.get("timestamp") is not None
-                   and (lo is None or r["timestamp"] >= lo) and (hi is None or r["timestamp"] < hi)]
+        records = [r for r in records if (ms := match.local_ms(r)) is not None
+                   and (lo is None or ms >= lo) and (hi is None or ms < hi)]
         scope = {"from": args.date_from, "to": args.date_to}
     if not records:
         raise SystemExit("no inventory records in scope")
@@ -288,6 +307,7 @@ def cmd_match(args):
     verified = _ensure_index(db, args, prof, family)
     records, account = _load_inventories(args.inventory, prof)
     records, scope = _scope_filter(records, args)
+    exported_at, warnings = _export_age(args.inventory)
     if prof:
         profiles.bind_google(db, prof)
     opts = match.Options(
@@ -315,8 +335,10 @@ def cmd_match(args):
     header = (f"Immich index owner: {label}\n" + "".join(f"  {line}\n" for line in extra) +
               f"Immich assets: {count} (indexed {verified[2]})  Google items: {len(records)}  (dry run: nothing was changed)\n")
     print(report.write_outputs(decisions, args.out, header))
-    path = report.write_plan(decisions, records, account, scope, args.out, owner)
+    path = report.write_plan(decisions, records, account, scope, args.out, owner, exported_at)
     print(f"plan: {path}  (load it in the userscript to trash; review report.csv and sample.csv first)")
+    for warning in warnings:
+        print(warning, file=sys.stderr)
 
 
 def cmd_missing(args):
@@ -495,7 +517,10 @@ def build_parser():
 
 
 def main(argv=None):
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if getattr(args, "date_to", None) and args.year is not None:
+        parser.error("argument --to: not allowed with argument --year")
     try:
         code = args.fn(args)
     except sqlite3.Error as e:

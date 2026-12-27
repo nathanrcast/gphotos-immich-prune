@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -162,6 +163,45 @@ class OwnAssetsOnly(Case):
         self.assertIn("missing", text)
         self.assertNotIn("b-partner", text)
         self.assertEqual(self.json_out("download-plan.json")["immich"], {"userId": "alice-id", "userName": "Alice"})
+
+
+class ExportDateAndScope(Case):
+    def export(self, *dates):
+        paths = []
+        for i, date in enumerate(dates):
+            inv = {"account": "g", "records": [rec(mediaKey=f"m{i}", tzOffset=12 * 3_600_000)]}
+            if date:
+                inv["exportedAt"] = date
+            paths.append(self.write(f"inv{i}.json", inv))
+        return paths
+
+    def test_old_or_undated_export_warns_and_still_writes_the_plan(self):
+        now = datetime.now(timezone.utc)
+        fresh = now.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        old = (now - timedelta(days=8)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        for dates, warning, stored in (([fresh], "", fresh), ([old], "more than 7 days", old),
+                                       ([None], "no export date", None), ([fresh, old], "more than 7 days", old),
+                                       ([old, None], "no export date", None)):
+            self.assertEqual(self.cli("match", *self.export(*dates), "--out", self.out), 0)
+            self.assertEqual(self.json_out("plan.json")["exportedAt"], stored)
+            if warning:
+                self.assertIn(warning, self.stderr)
+            else:
+                self.assertNotIn("WARNING", self.stderr)
+
+    def test_year_with_to_is_rejected(self):
+        for cmd in ("match", "missing"):
+            with self.assertRaises(SystemExit) as caught:
+                self.cli(cmd, self.inv, "--year", "2020", "--to", "2020-03-01", "--out", self.out)
+            self.assertEqual(caught.exception.code, 2)
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_date_range_is_local_time(self):
+        [path] = self.export(None)  # 12:26 UTC on the 13th is 00:26 local on the 14th
+        self.assertEqual(self.cli("match", path, "--from", "2020-09-14", "--to", "2020-09-14", "--out", self.out), 0)
+        self.assertIn("m0", self.report())
+        with self.assertRaises(SystemExit):
+            self.cli("match", path, "--to", "2020-09-13", "--out", self.out)
 
 
 class IndexBinding(Case):
