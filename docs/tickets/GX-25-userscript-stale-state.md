@@ -1,6 +1,6 @@
 # GX-25: Userscript — stale or partial saved state never acts as complete
 
-**Status:** DONE · **Wave:** 0 · **Depends on:** GX-23 · **Size:** S · **Risk:** H
+**Status:** DONE (PR #16) · **Wave:** 0 · **Depends on:** GX-23 · **Size:** S · **Risk:** H
 
 ## Goal
 Nothing the userscript saved earlier, or read only in part, counts as complete or current: not the shared-album index, a plan's age, a typed count or download progress.
