@@ -210,6 +210,13 @@ class ExportDateAndScope(Case):
         self.assertIn("many_to_one", self.report())
         self.assertNotIn("g1", self.report())
 
+    def test_tolerance_run_counts_records_without_a_filename(self):
+        path = self.write("i.json", {"account": "g", "records": [
+            rec(), rec(mediaKey="m2", fileName=None), rec(mediaKey="m3", fileName="")]})
+        for extra, warned in ((["--date-tolerance", "1d"], True), ([], False)):
+            self.assertEqual(self.cli("match", path, *extra, "--out", self.out), 0)
+            self.assertEqual("2 record(s) have no filename" in self.stderr, warned)
+
     def test_date_range_edges(self):
         start = T - T % 86_400_000  # 2020-09-13T00:00
         records = [rec(mediaKey=k, timestamp=t) for k, t in

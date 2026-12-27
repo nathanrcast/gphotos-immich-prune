@@ -311,6 +311,10 @@ def cmd_match(args):
     scoped = {id(r) for r in records}
     unscoped = [r for r in loaded if id(r) not in scoped]
     exported_at, warnings = _export_age(args.inventory)
+    nameless = sum(not store.name_key(r.get("fileName")) for r in loaded)
+    if args.date_tolerance and nameless:
+        warnings.append(f"WARNING: {nameless} record(s) have no filename; with --date-tolerance each one keeps every "
+                        "Immich asset within that window of its time.")
     if prof:
         profiles.bind_google(db, prof)
     opts = match.Options(

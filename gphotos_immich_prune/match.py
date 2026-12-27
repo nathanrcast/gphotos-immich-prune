@@ -212,13 +212,16 @@ def _match(db, rec, opts):
             return _evaluate(rec, ex[0], "exact"), {ex[0]["id"]}
 
     meta, tol, near, smaller = [], [], [], []
+    other_shape = set()  # other dimensions, but inside the time window
     for row in _candidates(db, rec):
         d = _dt(rec, row)
         if d is None:
             continue
         if not _dims_equal(rec, row):
-            if d <= TIME_TOL_MS and _smaller_same_shape(rec, row):
-                smaller.append(row)
+            if d <= TIME_TOL_MS:
+                other_shape.add(row["id"])
+                if _smaller_same_shape(rec, row):
+                    smaller.append(row)
             continue
         if d <= TIME_TOL_MS:
             meta.append((d, row))
@@ -231,12 +234,17 @@ def _match(db, rec, opts):
         if group:
             group.sort(key=lambda x: (bool(_degraded(rec, x[1])), not x[1]["live_video_id"], x[0], x[1]["id"]))
             if tier == "metadata_tolerance" and len(group) > 1:
-                return (_base(rec, "keep", "near_miss", "", group[0][1]["id"],
+                return (_base(rec, "keep", "near_miss", tier, group[0][1]["id"],
                               f"{len(group)} immich assets fit the date tolerance"), set())
             dec = _evaluate(rec, group[0][1], tier)
             if tier == "metadata_tolerance" and dec.decision == "trash":
                 dec.note = f"date differs by {group[0][0] / 1000:.0f}s (opt-in tolerance)"
-            return dec, {dec.immich_id}
+            # The sort can prefer a neighbour, so the nearest asset is claimed too: it may be the record's own.
+            nearest = min(d for d, _ in group)
+            claims = {dec.immich_id, *(row["id"] for d, row in group if d == nearest)}
+            if tier == "metadata_tolerance":
+                claims |= other_shape
+            return dec, claims
     if smaller:
         return (_base(rec, "keep", "degraded", "metadata", smaller[0]["id"],
                       "same name and time, but immich copy has lower resolution"), set())
@@ -273,16 +281,23 @@ def _claims(db, rec, opts, timeline):
     return ids
 
 
+def _doubtful(rec, d):
+    """An ambiguous tolerance, or a video for a record without a duration: another account can't settle it."""
+    return ((d.reason == "near_miss" and d.tier == "metadata_tolerance")
+            or (d.reason == "duration_mismatch" and rec.get("duration") is None))
+
+
 def _across(db, rec, opts, others):
     own = decide_one(db, rec, opts)
     if own.reason not in OTHER_ACCOUNT_REASONS:
         return own
+    exact_only = _doubtful(rec, own)
     for accepted in (True, False):
         for o in others:
             if o.accepted is not accepted:
                 continue
             d = decide_one(o.db, rec, opts)
-            if d.decision != "trash":
+            if d.decision != "trash" or (exact_only and d.tier != "exact"):
                 continue
             d.owner = o.label
             if not accepted:

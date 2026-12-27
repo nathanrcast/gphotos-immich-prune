@@ -4,6 +4,7 @@ import hashlib
 import os
 import sys
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -329,6 +330,64 @@ class FailClosed(unittest.TestCase):
     def test_video_size_is_not_required(self):
         video = asset(type="VIDEO", duration="0:00:10.00000", exif={"fileSizeInByte": None})
         self.assertEqual(one(rec(duration=10_000, size=None), [video]).decision, "trash")
+
+    def stamp(self, asset_id, ms, **kw):
+        iso = datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat(timespec="milliseconds")
+        return asset(id=asset_id, localDateTime=iso, fileCreatedAt=iso, **kw)
+
+    def test_nearest_asset_is_claimed_when_the_sort_prefers_another(self):
+        preferred = (dict(livePhotoVideoId="v"), {}), ({}, dict(exif={"fileSizeInByte": 100}))
+        for better, worse in preferred:
+            assets = [self.stamp("a1", T, **worse), self.stamp("a2", T + 1500, **better)]
+            ds = self.pair({"timestamp": T, "inSharedAlbum": True}, assets,
+                           second={"timestamp": T - 1000, "size": 50})
+            self.assertEqual(ds[1], ("keep", "many_to_one"), better or worse)
+
+    def test_every_equally_near_asset_is_claimed(self):
+        small = {"exif": {"fileSizeInByte": 100}}
+        assets = [self.stamp("a1", T, **small), self.stamp("a2", T, **small),
+                  self.stamp("a3", T + 1500)]
+        ds = run([rec(mediaKey="g1", timestamp=T, inSharedAlbum=True),
+                  rec(mediaKey="g2", timestamp=T - 1000, size=50)], [assets[1], assets[0], assets[2]])
+        self.assertEqual(ds[1].reason, "many_to_one")
+        claims = match._match(self.index(assets), rec(), match.Options())[1]
+        self.assertEqual(claims, {"a1", "a2", "a3"})
+
+    def test_tolerance_match_also_claims_the_close_asset_of_other_dims(self):
+        other = {"exif": {"exifImageWidth": 3000, "exifImageHeight": 2250}}
+        first = {"width": 3000, "height": 2250, "inSharedAlbum": True, "timestamp": T}
+        ds = self.pair(first, [asset(), self.stamp("a9", T + 5 * 3_600_000, **other)],
+                       second={"timestamp": T + 1000}, date_tolerance_ms=86_400_000)
+        self.assertEqual(ds[1], ("keep", "many_to_one"))
+
+    def test_nameless_window_includes_its_last_millisecond(self):
+        for offset, expected in ((-2001, "trash"), (-2000, "keep"), (2000, "keep"), (2001, "trash")):
+            first = {"fileName": None, "inSharedAlbum": True, "timestamp": T + offset}
+            self.assertEqual(self.pair(first, [asset()])[1][0], expected, offset)
+
+    def index(self, assets):
+        db = store.connect()
+        self.addCleanup(db.close)
+        for a in assets:
+            store.add_asset(db, a)
+        return db
+
+    def test_doubtful_own_match_borrows_only_on_an_exact_checksum(self):
+        hour = 3_600_000
+        digest = "AAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        ambiguous = [self.stamp("a1", T - 4 * hour), self.stamp("a2", T + 8 * hour)]
+        video = [asset(type="VIDEO", duration="0:00:03.00000", checksum=None)]
+        for own, theirs, reason in ((ambiguous, self.stamp("b1", T - 4 * hour), "near_miss"),
+                                    (video, asset(id="b1"), "duration_mismatch")):
+            own = [{**a, "checksum": None} for a in own]
+            for accepted in (True, False):
+                opts = match.Options(date_tolerance_ms=24 * hour, exact_checksum=True)
+                others = [match.Other("bob", self.index([theirs]), accepted)]
+                d = match.decide(self.index(own), [rec(dedupKey="d1")], opts, others)[0]
+                self.assertEqual((d.decision, d.reason, d.owner), ("keep", reason, ""))
+            d = match.decide(self.index(own), [rec(dedupKey=digest)], opts,
+                             [match.Other("bob", self.index([{**theirs, "checksum": digest}]), True)])[0]
+            self.assertEqual((d.decision, d.tier, d.owner), ("trash", "exact", "bob"))
 
     def test_video_asset_without_google_duration_keep(self):
         video = asset(type="VIDEO", duration="0:00:03.00000")
