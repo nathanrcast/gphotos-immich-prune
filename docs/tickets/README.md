@@ -13,6 +13,7 @@ Plan: [`../extension_plan.md`](../extension_plan.md). Process and review: [`../w
 | [GX-23](GX-23-plan-owner-check.md) | Userscript: refuse plans without a verified Immich owner | S | H | 01, 22 | DONE |
 | [GX-25](GX-25-userscript-stale-state.md) | Userscript: stale or partial saved state never acts as complete | S | H | 23 | DONE |
 | [GX-03](GX-03-cli-profiles.md) | CLI profiles and `accept_from` | M | H | 01 | DONE |
+| [GX-24](GX-24-matcher-fail-closed.md) | Matcher: fail closed on unknown and ambiguous matches | S | H | 01, 03 | DONE |
 | [GX-04](GX-04-ci.md) | CI and PR template | S | – | – | DONE |
 | **Wave 1** | **Go/no-go** | | | | |
 | [GX-05](GX-05-skeleton-and-spike.md) | Skeleton and two-account spike [HUMAN] | M | – | 01, 02 | TODO |
@@ -44,7 +45,7 @@ At most three at once. Tickets on one line touch different files.
 
 | Wave | Order |
 |---|---|
-| 0 | 01 + 02 + 04 → 03 + 22 → 23 |
+| 0 | 01 + 02 + 04 → 03 + 22 → 23 → 24 |
 | 1 | 05 → maintainer's go/no-go |
 | 2 | 06 + 08 + 09 → 07 → 10 |
 | 3 | 11 + 12 → 13 → 14 (maintainer) |
