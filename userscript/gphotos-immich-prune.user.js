@@ -461,8 +461,9 @@
   // ---------- shared-album membership ----------
   async function runShared(s) {
     let st = await s.metaGet('shared');
-    if (!st || !(nowMs() - (st.done ? st.finishedAt : st.startedAt) <= SHARED_MAX_AGE_MS)) {
-      st = { startedAt: nowMs(), albums: [], albumsPageId: null, albumsDone: false, linksPageId: null, linksDone: false, links: [], idx: 0, cursor: null, linkIdx: 0, done: false, failed: false };
+    // no startedAt: built by v0.7 or earlier, which accepted partial reads
+    if (!st || st.failed || typeof st.startedAt !== 'number' || !(nowMs() - (st.done ? st.finishedAt : st.startedAt) <= SHARED_MAX_AGE_MS)) {
+      st = { startedAt: nowMs(), albums: [], albumsPageId: null, albumsDone: false, linksPageId: null, linksDone: false, links: [], idx: 0, cursor: null, seen: [], linkIdx: 0, done: false, failed: false };
       await s.sharedRestart(st);
     }
     if (st.done) { log('shared-album index is fresh; reusing it'); return st; }
@@ -501,15 +502,18 @@
         for (;;) {
           const p = await api.albumItems(t.key, st.cursor, t.authKey);
           keyed(p.items, 'shared album item');
+          // album items have their own mediaKeys: only the dedupKey ties one to the library
+          if (p.items.some((i) => !i.dedupKey)) { st.failed = true; log('shared album item without a dedupKey: membership is unknown'); }
           await s.putMany('shared', p.items.flatMap((i) => [i.mediaKey, i.dedupKey].filter(Boolean).map((k) => ({ k }))));
-          st.read = (st.read || 0) + p.items.length;
+          st.seen = [...new Set([...st.seen, ...p.items.map((i) => i.mediaKey)])];
           st.cursor = p.nextPageId || null;
           await save();
           if (!st.cursor) break;
         }
-        if (typeof t.itemCount === 'number' && st.read < t.itemCount) {
+        // a link to an album that is not listed has no count to check against
+        if (t.mustWork && !(Number.isFinite(t.itemCount) && st.seen.length >= t.itemCount)) {
           st.failed = true;
-          log(`shared album ${t.key.slice(0, 8)}...: Google says ${t.itemCount} items, read ${st.read}`);
+          log(`shared album ${t.key.slice(0, 8)}...: Google says ${t.itemCount} items, read ${st.seen.length}`);
         }
       } catch (e) {
         // only an invalid or unknown id on the first page says the link is not an album
@@ -518,14 +522,14 @@
         else throw e;
       }
       st.idx++;
-      st.read = 0;
+      st.seen = [];
       await save();
       log(`shared sources scanned: ${st.idx}/${targets.length}`);
     }
     st.done = true;
     st.finishedAt = nowMs();
     await save();
-    log(st.failed ? 'shared-album index INCOMPLETE: membership will be exported as unknown (kept)' : 'shared-album index complete');
+    log(st.failed ? 'shared-album index INCOMPLETE' : 'shared-album index complete');
     return st;
   }
 
@@ -536,10 +540,11 @@
     if (st.done) { log(`listing for ${scope.key} already done (${st.n} items)`); return; }
     const lowTs = scope.lo - 2 * 86400000;
     log(st.n ? `resuming listing at ${new Date(st.ts).toISOString().slice(0, 10)} (${st.n} items so far)` : 'listing library');
+    const emptyPages = new Set();
     for (;;) {
       const p = await api.library(st.pageId, st.ts, 500);
       if (!p.items.length && !p.nextPageId) { st.done = true; await s.metaSet(mk, st); break; }
-      if (!p.items.length && p.nextPageId === st.pageId) throw new Error('Google repeated a page; listing is not advancing');
+      if (!p.items.length && emptyPages.add(st.pageId).has(p.nextPageId)) throw new Error('Google repeated a page; listing is not advancing');
       const recs = p.items.filter((r) => r.mediaKey && r.timestamp != null && r.timestamp >= lowTs).map((r) => {
         r.infoDone = false; return r;
       });
@@ -561,7 +566,7 @@
   async function runInfo(s, scope) {
     const all = (await s.all('records')).filter((r) => inScope(r, scope) && !r.infoDone);
     if (!all.length) { log('file info already complete'); return; }
-    let mode = (await s.metaGet('infoMode')) || 'batch';
+    let mode = (await s.metaGet('infoMode2')) || 'batch';
     log(`file info for ${all.length} items (mode ${mode})`);
     let done = 0;
     let misses = 0;
@@ -588,7 +593,7 @@
         misses = got.length ? 0 : misses + 1;
         if (misses >= 3) {
           log('batch info EWgK9e returned no fileName 3 times in a row; falling back to per-item fDcn4b (slow, run overnight)');
-          mode = 'item'; await s.metaSet('infoMode', mode);
+          mode = 'item'; await s.metaSet('infoMode2', mode);
           continue;
         }
         retry.push(...chunk.filter((r) => !got.includes(r)));
@@ -647,6 +652,7 @@
         count: records.length, records });
     }
     log(`export finished: ${recs.length} items in ${years.size} file(s). Compare the count with Google's for that year.`);
+    if (shared.failed || !shared.done) log('WARNING: the shared-album index is not complete, so album membership is unknown and `match` will keep every item of this export. Press Export again to rebuild it.');
   }
 
   // ---------- album export (read-only) ----------
@@ -848,6 +854,8 @@
   }
 
   function checkPlanAge(p) {
+    if (!Number.isFinite(p.createdMs)) throw new Error('plan has no valid creation time; run `match` again');
+    if (p.createdMs - nowMs() > 24 * 3600 * 1000) throw new Error('plan is dated in the future; check the clock and run `match` again');
     if (nowMs() - p.createdMs > PLAN_MAX_AGE_MS) throw new Error('plan is older than 7 days; run `match` again');
   }
   const immichAccount = (p) => String(p.immich.userName || `user ${p.immich.userId}`);

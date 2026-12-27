@@ -41,7 +41,8 @@ function load(indexedDB = fakeIndexedDB()) {
     lcxiM: () => [[libraryItem(who)], null, null],
     Z5xsfc: () => paged(tab.albums, asked[0], (a) => {
       const ext = [];
-      ext[1] = a.title || a.key; ext[3] = a.count; ext[4] = !!a.shared;
+      ext[1] = a.title || a.key; ext[4] = !!a.shared;
+      ext[3] = 'count' in a ? a.count : new Set((tab.albumItems[a.key] || [[]]).flat().map((i) => i.mediaKey)).size;
       return [a.key, { 72930366: ext }];
     }),
     F2A0H: () => paged(tab.links, asked[0], (key) => { const l = []; l[6] = key; return l; }),
@@ -1141,7 +1142,8 @@ const counted = (count, pages) => (tab) => { tab.albums = [[{ key: 'a1', shared:
 
 test('membership is unknown when fewer shared items are read than the album holds', async () => {
   assert.strictEqual(await exported(counted(2, [[other]])), null);
-  assert.strictEqual(await exported(counted(2, [[other], [other]])), false);
+  assert.strictEqual(await exported(counted(2, [[other], [{ mediaKey: 'z', dedupKey: 'w' }]])), false);
+  assert.strictEqual(await exported(counted(2, [[other], [other]])), null);
   assert.strictEqual(await exported((tab) => { counted(2, [[other]])(tab); tab.albums[0][0].shared = false; tab.links = [['a1']]; }), null);
 });
 
@@ -1330,12 +1332,123 @@ async function batches(n, miss) {
 
 test('one batch without filenames falls back for that batch only', async () => {
   const { app, batchCalls, itemCalls } = await batches(101, [0]);
-  assert.deepStrictEqual([batchCalls, itemCalls, meta(app, 'infoMode')], [2, 100, undefined]);
+  assert.deepStrictEqual([batchCalls, itemCalls, meta(app, 'infoMode2')], [2, 100, undefined]);
 });
 
 test('batch mode is left only after 3 misses in a row', async () => {
   const apart = await batches(401, [0, 2, 3]);
-  assert.deepStrictEqual([apart.batchCalls, meta(apart.app, 'infoMode')], [5, undefined]);
+  assert.deepStrictEqual([apart.batchCalls, meta(apart.app, 'infoMode2')], [5, undefined]);
   const inARow = await batches(401, [0, 1, 2]);
-  assert.deepStrictEqual([inARow.batchCalls, inARow.itemCalls, meta(inARow.app, 'infoMode')], [3, 401, 'item']);
+  assert.deepStrictEqual([inARow.batchCalls, inARow.itemCalls, meta(inARow.app, 'infoMode2')], [3, 401, 'item']);
+});
+
+// The shared-album state v0.7 saved for a finished index: no startedAt.
+test('a finished shared index from v0.7 is built again', async () => {
+  const app = load();
+  const s = await app.storeFor(ALICE);
+  await s.metaSet('shared', { albums: [], albumsDone: true, linksDone: true, links: [], idx: 0, cursor: null, done: true, failed: false, finishedAt: Date.now() });
+  sharedAlbum([same])(app.tab);
+  await app.export();
+  assert.strictEqual(flag(app), true);
+});
+
+test('membership is unknown after a shared album item without a dedupKey', async () => {
+  assert.strictEqual(await exported(sharedAlbum([{ mediaKey: 'album-only-key' }])), null);
+});
+
+test('membership is unknown when a listed shared album has no item count', async () => {
+  for (const count of [undefined, null, '1']) assert.strictEqual(await exported(counted(count, [[other]])), null, `count ${count}`);
+  assert.strictEqual(await exported((tab) => { tab.links = [['l1']]; tab.albumItems.l1 = [[other]]; }), false);
+  // a linked album that is listed keeps its count
+  assert.strictEqual(await exported((tab) => { tab.albums = [[{ key: 'a1' }]]; tab.links = [['a1']]; tab.albumItems.a1 = [[other]]; }), false);
+});
+
+test('each shared album is counted on its own', async () => {
+  assert.strictEqual(await exported((tab) => {
+    tab.albums = [[{ key: 'a1', shared: true, count: 2 }, { key: 'a2', shared: true, count: 2 }]];
+    tab.albumItems.a1 = [[other, { mediaKey: 'z', dedupKey: 'w' }]];
+    tab.albumItems.a2 = [[copy]];
+  }), null);
+});
+
+test('a failed shared index is built again at once, and the export says it is unknown', async () => {
+  const app = load();
+  sharedAlbum([same])(app.tab);
+  app.tab.reject = (rpcid) => rpcid === 'snAcKc' && 14;
+  await app.export();
+  assert.strictEqual(flag(app), null);
+  assert.match(app.log(), /WARNING: .*album membership is unknown and `match` will keep every item/);
+  app.tab.reject = null;
+  const at = app.log().length;
+  await app.export();
+  assert.strictEqual(flag(app, 1), true);
+  assert.doesNotMatch(app.log().slice(at), /WARNING|reusing/);
+});
+
+test('a half-built shared index that already failed is not resumed', async () => {
+  const app = load();
+  app.tab.albums = [[{ key: 'a0', shared: true, count: 1 }, { key: 'a9', shared: true, count: 0 }]];
+  app.tab.respond = (rpcid) => { if (rpcid === 'snAcKc' && app.tab.sent.filter((c) => c.rpcid === rpcid).length === 2) app.page.button('Stop').click(); };
+  await app.export();
+  assert.strictEqual(meta(app, 'shared').failed, true);
+  app.tab.respond = null;
+  app.tab.albumItems.a0 = [[same]];
+  await app.export();
+  assert.strictEqual(flag(app), true);
+});
+
+test('shared state and keys are read in one transaction', async () => {
+  const app = load();
+  const otherTab = await load(app.indexedDB).storeFor(ALICE);
+  sharedAlbum([same])(app.tab);
+  await app.export();
+  const box = app.page.textarea();
+  let text = box.value;
+  // the other tab's rebuild is queued right behind the first transaction of the read
+  Object.defineProperty(box, 'value', {
+    get: () => text,
+    set: (v) => {
+      if (/reusing it\n$/.test(v)) {
+        app.indexedDB.faults.onTransaction = () => {
+          app.indexedDB.faults.onTransaction = () => {};
+          otherTab.sharedRestart({ startedAt: 1, done: false });
+        };
+      }
+      text = v;
+    },
+  });
+  await app.export();
+  assert.strictEqual(flag(app, 1), true);
+});
+
+test('a per-item mode saved by v0.7 is ignored', async () => {
+  const app = load();
+  await (await app.storeFor(ALICE)).metaSet('infoMode', 'item');
+  await app.export();
+  assert.ok(calls(app).includes('EWgK9e'));
+  assert.ok(!calls(app).includes('fDcn4b'));
+});
+
+test('empty library pages that alternate stop the listing', { timeout: 5000 }, async () => {
+  const app = load();
+  let n = 0;
+  app.tab.raw = (rpcid) => {
+    if (rpcid !== 'lcxiM') return undefined;
+    if (++n > 20) app.page.button('Stop').click();
+    return [[], n % 2 ? 'a' : 'b', null];
+  };
+  await app.export();
+  assert.match(app.log(), /error: Google repeated a page/);
+  assert.strictEqual(n, 3);
+});
+
+test('a plan without a numeric creation time is refused', async () => {
+  for (const createdMs of ['2015-01-01', {}, [Date.now()]]) {
+    refused(await loadWith((p) => { p.createdMs = createdMs; }), /plan refused: plan has no valid creation time/);
+  }
+});
+
+test('a plan dated more than a day ahead is refused', async () => {
+  refused(await loadWith((p) => { p.createdMs += DAY + 60000; }), /plan refused: plan is dated in the future/);
+  assert.match((await loadWith((p) => { p.createdMs += DAY - 60000; })).log(), /plan loaded/);
 });
