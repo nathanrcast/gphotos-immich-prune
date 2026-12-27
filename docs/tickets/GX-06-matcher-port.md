@@ -28,13 +28,13 @@ Rules for several accounts, as `match.py` has them:
 - A trash from an accepted account is that account's decision (`tier`, `immichId`, `note`) with `owner` set.
 - An `other_account` row is a keep that carries the other account's `owner`, `tier` and `immichId`; its note is `<label>'s account holds a good copy; it counts only if accept_from names <label>`.
 - `many_to_one` groups by (Immich user id of the owner, `immichId`). Two labels with one user are one owner. The server is left out on purpose: one server can have two addresses. An `other` without a user id counts under its label.
-- `many_to_one` counts only rows that are still `trash` at that point. `only_quota` runs after it and touches only `trash` rows.
+- `many_to_one` counts claimants, not `trash` rows: every record claims what it matches in the own and each accepted index, whatever its decision, and a `trash` row with any contested claim keeps ([GX-24 task 1](GX-24-matcher-fail-closed.md)). `only_quota` runs after it and touches only `trash` rows.
 - Both change only `decision`, `reason` and `note`; `owner`, `tier` and `immichId` stay.
 - The step order per item and the five reasons that reach another account: [GX-03 task 6](GX-03-cli-profiles.md).
 
 ## Tasks
 1. Turn every case in `tests/test_match.py`, and the `others` cases from GX-03, into JSON vectors: records, assets, options, others, expected decisions. Python and JS tests both read them.
-2. Port `decide_one`, `_evaluate`, `_degraded`, `_dt`, the sort keys, `decide` with `others`, `many_to_one`, `only_quota`, and `in_immich`.
+2. Port `decide_one`, `_match`, `_size_unknown`, `_evaluate`, `_degraded`, `_dt`, the sort keys, `decide` with `others`, `many_to_one`, `only_quota`, and `in_immich`.
 3. `parity.py --seed N --count M` makes random libraries biased towards trouble, runs both sides (Node as a subprocess) and prints the first difference as a new vector. Include: repeated names, `(1)` suffixes, missing extensions, names with accents and non-Latin letters, swapped and slightly different sizes, missing or null fields, equal-distance ties, times at 2,000/2,001 ms and at one day, live photos, videos, several accounts.
 4. CI runs `parity.py` with a fixed seed and 20,000 items.
 

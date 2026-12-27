@@ -331,15 +331,15 @@ The default for every item is **keep**. Only assets owned by the user of your AP
    - the same filename (case-insensitive; Google's `(1)` duplicate suffix ignored),
    - the same capture time within 2 seconds (compared as local wall-clock, or UTC),
    - the same dimensions (90° rotation allowed),
-   - for videos, the same duration within 1 second.
-3. The Immich copy is not lower resolution, and for original-quality photos not a smaller file.
+   - for videos, the same duration within 1 second. An Immich video for a Google item without a duration doesn't count.
+3. The Immich copy is not lower resolution, and for original-quality photos (or unknown quality) not a smaller file, with both sizes known.
 4. For a Google live/motion photo, the Immich copy also has its video part.
-5. No other Google item matches the same Immich asset.
+5. No other Google item matches the same Immich asset, including items that are kept (in a shared album, not yours, a worse copy).
 
 Optional tiers:
 
 - `--exact-checksum` — Google `dedupKey` equals Immich's SHA-1 checksum. Off by default; enable only after Probe shows the two agree.
-- `--date-tolerance 1d` — accept a same-name, same-dimension match whose date differs by up to the given gap.
+- `--date-tolerance 1d` — accept a same-name, same-dimension match whose date differs by up to the given gap, if only one asset fits.
 
 Keep reasons in the report:
 
@@ -350,9 +350,9 @@ Keep reasons in the report:
 | `unknown_album_info` | Album membership couldn't be fetched — kept to be safe. |
 | `no_timestamp` | Google returned no capture time. |
 | `unmatched` | Immich has no asset with this name, time and size. |
-| `near_miss` | Same name and dimensions, date off by up to a day. See `--date-tolerance`. |
-| `degraded` | Immich's copy is lower resolution or smaller than Google's original. |
-| `duration_mismatch` | Video length differs. |
+| `near_miss` | Same name and dimensions, date off by up to a day, or several assets within the tolerance. See `--date-tolerance`. |
+| `degraded` | Immich's copy is lower resolution or smaller than Google's original, or a size is unknown. |
+| `duration_mismatch` | Video length differs, or Google gave none for an Immich video. |
 | `live_photo_no_video` | Immich has the still but not the motion part. |
 | `many_to_one` | Several Google items match one Immich asset — ambiguous. |
 | `other_account` | Only another [profile](#several-people-profiles)'s account holds a good copy, and yours doesn't accept it. The note names the account. |
@@ -385,7 +385,7 @@ python3 -m gphotos_immich_prune [--db PATH] COMMAND ...
 
 index                          page your own Immich assets into the cache
 match INVENTORY.json [...]     dry run: write summary.txt, report.csv, sample.csv, plan.json
-    --year YYYY | --from YYYY-MM-DD --to YYYY-MM-DD
+    --year YYYY | --from YYYY-MM-DD --to YYYY-MM-DD   local capture date
     --date-tolerance 1d        opt in: accept near-miss dates within the gap (s/m/h/d)
     --exact-checksum           opt in: match dedupKey against Immich SHA-1
     --only-quota               plan only items that free Google storage
@@ -393,7 +393,7 @@ match INVENTORY.json [...]     dry run: write summary.txt, report.csv, sample.cs
     --max-index-age HOURS      re-page automatically when older than this (default 6)
     --out DIR                  output directory (default: .)
 missing INVENTORY.json [...]   list Google items Immich lacks: write download-plan.json, missing.csv
-    --year YYYY | --from YYYY-MM-DD --to YYYY-MM-DD
+    --year YYYY | --from YYYY-MM-DD --to YYYY-MM-DD   local capture date
     --include-not-owned        also list items you don't own
     --refresh-index / --max-index-age HOURS   as for match
     --out DIR                  output directory (default: .)
@@ -406,6 +406,8 @@ albums GOOGLE-ALBUMS.json      copy non-shared albums to Immich (dry run unless 
 report [--year YYYY] [--out DIR]   re-render outputs from the last match
 profiles check                 check each profile's key, user, permissions and index
 ```
+
+`match` warns when an inventory is older than 7 days or has no export date: album and sharing flags date from the export. Export again before trashing.
 
 Every command also takes `--profile NAME` and `--profiles PATH` (see [profiles](#several-people-profiles)).
 
