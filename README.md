@@ -334,7 +334,7 @@ The default for every item is **keep**. Only assets owned by the user of your AP
    - for videos, the same duration within 1 second. An Immich video for a Google item without a duration doesn't count.
 3. The Immich copy is not lower resolution, and for original-quality photos (or unknown quality) not a smaller file, with both sizes known.
 4. For a Google live/motion photo, the Immich copy also has its video part.
-5. No other Google item matches the same Immich asset, including items that are kept (in a shared album, not yours, a worse copy) or outside `--year`/`--from`/`--to`. An item that matches nothing still counts against every asset its name and capture time allow, whatever its dimensions; without a filename it counts by time, without a time by filename, without both not at all. Only the loaded inventory files are seen: a sibling in a file you didn't pass (the next year's export, say) can't be counted.
+5. No other Google item matches the same Immich asset, including items that are kept (in a shared album, not yours, a worse copy) or outside `--year`/`--from`/`--to`. An item that matches nothing still counts against every asset its name and capture time allow, whatever its dimensions; without a filename it counts by time, without a time by filename, without both not at all. With `--date-tolerance` the window widens to the tolerance, so records without a filename keep a lot; `match` prints how many there are. Only the loaded inventory files are seen: a sibling in a file you didn't pass (the next year's export, say) can't be counted.
 
 Optional tiers:
 
@@ -350,7 +350,7 @@ Keep reasons in the report:
 | `unknown_album_info` | Album membership couldn't be fetched — kept to be safe. |
 | `no_timestamp` | Google returned no capture time. |
 | `unmatched` | Immich has no asset with this name, time and size. |
-| `near_miss` | Same name and dimensions, date off by up to a day, or several assets within the tolerance. See `--date-tolerance`. |
+| `near_miss` | Same name and dimensions, date off by up to a day, or several assets within the tolerance (then only an exact checksum lets an accepted account's copy count, as for an Immich video against an item without a duration). See `--date-tolerance`. |
 | `degraded` | Immich's copy is lower resolution or smaller than Google's original, or a size is unknown. |
 | `duration_mismatch` | Video length differs, or Google gave none for an Immich video. |
 | `live_photo_no_video` | Immich has the still but not the motion part. |

@@ -34,7 +34,7 @@ Rules for several accounts, as `match.py` has them:
 
 ## Tasks
 1. Turn every case in `tests/test_match.py`, and the `others` cases from GX-03, into JSON vectors: records, assets, options, others, expected decisions. Python and JS tests both read them.
-2. Port `decide_one`, `_match`, `_claims`, `_timeline`, `_size_unknown`, `_evaluate`, `_degraded`, `_dt`, the sort keys, `decide` with `others`, `many_to_one`, `only_quota`, and `in_immich`.
+2. Port `decide_one`, `_match`, `_claims`, `_doubtful`, `_timeline`, `_size_unknown`, `_evaluate`, `_degraded`, `_dt`, the sort keys, `decide` with `others`, `many_to_one`, `only_quota`, and `in_immich`.
 3. `parity.py --seed N --count M` makes random libraries biased towards trouble, runs both sides (Node as a subprocess) and prints the first difference as a new vector. Include: repeated names, `(1)` suffixes, missing extensions, names with accents and non-Latin letters, swapped and slightly different sizes, missing or null fields, equal-distance ties, times at 2,000/2,001 ms and at one day, live photos, videos, several accounts.
 4. CI runs `parity.py` with a fixed seed and 20,000 items.
 
