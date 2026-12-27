@@ -6,7 +6,7 @@ Free up Google Photos storage after moving your library to [Immich](https://immi
 
 It also works the other way: it can list everything Google has that Immich doesn't, and have Google build zips of those items so you can backfill Immich before you prune. And it can copy your non-shared Google albums to Immich.
 
-> **Status: alpha (userscript v0.7).** The matcher is tested, and the export, match and trash flow has run against a real library of about 40,000 items. The browser side talks to undocumented Google Photos endpoints, and the zip download is newer and less proven. Album copying is new and has not yet run on a real account. Run **Probe** first, pilot with 10 items (or 1 zip), and keep your Immich backups healthy. Reports from Probe runs are welcome as issues (strip your filenames first).
+> **Status: alpha (userscript v0.8).** The matcher is tested, and the export, match and trash flow has run against a real library of about 40,000 items. The browser side talks to undocumented Google Photos endpoints, and the zip download is newer and less proven. Album copying is new and has not yet run on a real account. Run **Probe** first, pilot with 10 items (or 1 zip), and keep your Immich backups healthy. Reports from Probe runs are welcome as issues (strip your filenames first).
 
 ## Contents
 
@@ -116,7 +116,7 @@ Shared-album items carry different internal keys from the same items in your lib
 
 Fill the scope — a **year** (e.g. `2015`) or a **from/to** date range — and press **Export**. Leaving the scope blank exports everything.
 
-Export lists the library, builds the shared-album/shared-link index, collects filename, size, quality and "counts against storage" for each item, and downloads `google-inventory-alice-<year>.json`. Progress is saved in IndexedDB: if you **Stop**, reload, or the laptop sleeps, press Export again with the same scope and it resumes. **Reset saved progress** clears it for the account the tab is signed in to. If that account's trash log has entries, it is downloaded first and you are asked to confirm you have the file; Cancel keeps everything.
+Export lists the library, builds the shared-album/shared-link index, collects filename, size, quality and "counts against storage" for each item, and downloads `google-inventory-alice-<year>.json`. Progress is saved in IndexedDB: if you **Stop**, reload, or the laptop sleeps, press Export again with the same scope and it resumes. A shared-album index is reused, or a half-built one resumed, for one hour; after that it is built again. If it can't be read completely, every item is exported with unknown membership, which `match` keeps. **Reset saved progress** clears it for the account the tab is signed in to. If that account's trash log has entries, it is downloaded first and you are asked to confirm you have the file; Cancel keeps everything.
 
 ### 2. Match (the dry run)
 
@@ -147,11 +147,11 @@ total  1842   1512        12        103            61        154      7.84     0
 
 1. In the overlay, pick `out/2015/plan.json` under **Trash plan**. It shows the count and the first 20 filenames.
 2. For the first run, enter **10** in *first N only (pilot)*.
-3. Type the item count into the confirm box and press **Start trash**.
+3. Type the item count into the confirm box and press **Start trash**. The box is cleared as the run starts, so each run is confirmed on its own.
 4. Check those items in Google Photos → Trash and confirm your shared albums are intact.
 5. Clear the pilot field and run the rest of the plan.
 
-Each batch (at most 25) is re-checked live first; anything now in a shared album, not owned, renamed or with a changed key is skipped. A `trash-log-alice.json` with every trashed key is downloaded (also via **Download log**). A run that stops early downloads nothing, but what it did is saved: use **Download log**. Plans older than 7 days, or made for a different Google account, are refused — re-export and re-match instead.
+Each batch (at most 25) is re-checked live first; anything now in a shared album, not owned, renamed or with a changed key is skipped. A `trash-log-alice.json` with every trashed key is downloaded (also via **Download log**). A run that stops early downloads nothing, but what it did is saved: use **Download log**. Plans older than 7 days, or made for a different Google account, are refused — re-export and re-match instead. The age is checked again at Start and before each batch.
 
 ### Several Google accounts in one browser
 
@@ -169,7 +169,7 @@ python3 -m gphotos_immich_prune missing google-inventory-alice-*.json --out out/
 
 This writes `download-plan.json` (items under a `downloads` key, `"kind": "download"`; the trash loader refuses it) and `missing.csv`, and prints a per-year table. It is deliberately inclusive: an item counts as already in Immich only if its checksum or a same-name asset within a day matches, and by default only items you own are listed. Downloading extra is harmless; your importer should skip what Immich already has.
 
-In the overlay, run **Probe** first and check `downloadZip` in `probe-alice.json` (token ok, file name, URL present). Then pick the plan under **Download plan**, set the zip size (GB), enter a small *first N zips only (pilot)*, and press **Start download**. Zips are built by Google, polled until ready, and land in the browser's download folder one at a time (30 s apart); allow multiple downloads for photos.google.com. Progress resumes after Stop or reload, and `download-log-alice.json` records each zip. Import the zips with your own importer. Download only creates a zip; nothing in Google changes.
+In the overlay, run **Probe** first and check `downloadZip` in `probe-alice.json` (token ok, file name, URL present). Then pick the plan under **Download plan**, set the zip size (GB), enter a small *first N zips only (pilot)*, and press **Start download**. Zips are built by Google, polled until ready, and land in the browser's download folder one at a time (30 s apart); allow multiple downloads for photos.google.com. Progress resumes after Stop or reload. It is kept per item, so you can change the zip size between runs, and *first N zips* counts the zips still to do. `download-log-alice.json` records each zip. Progress saved by v0.7 or earlier is not carried over: those zips are requested again. Import the zips with your own importer. Download only creates a zip; nothing in Google changes.
 
 ## Copy albums to Immich
 
