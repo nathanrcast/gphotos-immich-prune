@@ -4,6 +4,7 @@ import hashlib
 import os
 import sys
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -214,6 +215,200 @@ class Matching(unittest.TestCase):
         self.assertEqual(one(r, [a]).reason, "unmatched")
         d = one(r, [a], exact_checksum=True)
         self.assertEqual((d.decision, d.tier), ("trash", "exact"))
+
+
+class FailClosed(unittest.TestCase):
+    """GX-24: each guard only turns a trash into a keep."""
+    FIRST = dict(mediaKey="g1", dedupKey="x1", fileName="IMG_0001 (1).JPG", timestamp=T - 1000)
+    SECOND = dict(mediaKey="g2", dedupKey="x2", fileName="IMG_0001 (2).JPG")
+
+    def pair(self, first, assets, second=None, **opts):
+        ds = run([rec(**{**self.FIRST, **first}), rec(**{**self.SECOND, **(second or {})})], assets, **opts)
+        return [(d.decision, d.reason) for d in ds]
+
+    def test_policy_kept_record_claims_its_asset(self):
+        for kw, reason in (({"inSharedAlbum": True}, "shared_album"), ({"isOwned": False}, "not_owned"),
+                           ({"isOwned": None}, "unknown_owner"), ({"inSharedAlbum": None}, "unknown_album_info")):
+            self.assertEqual(self.pair(kw, [asset()]), [("keep", reason), ("keep", "many_to_one")])
+
+    def test_degraded_record_claims_its_asset(self):
+        self.assertEqual(self.pair({"size": 9_000_000}, [asset()]),
+                         [("keep", "degraded"), ("keep", "many_to_one")])
+
+    def test_record_with_only_a_smaller_copy_claims_it(self):
+        self.assertEqual(self.pair({"width": 8000, "height": 6000}, [asset()]),
+                         [("keep", "degraded"), ("keep", "many_to_one")])
+
+    def test_ambiguous_tolerance_record_claims_every_fit(self):
+        later = "2020-09-13T20:26:40.000Z"
+        assets = [asset(), asset(id="a2", localDateTime=later, fileCreatedAt=later)]
+        first = {"timestamp": T + 3 * 3_600_000}
+        self.assertEqual(self.pair(first, assets, date_tolerance_ms=86_400_000),
+                         [("keep", "near_miss"), ("keep", "many_to_one")])
+
+    def test_policy_kept_record_claims_in_an_accepted_account(self):
+        own, bob = store.connect(), store.connect()
+        self.addCleanup(own.close)
+        self.addCleanup(bob.close)
+        store.add_asset(bob, asset())
+        records = [rec(**self.FIRST, inSharedAlbum=True), rec(**self.SECOND)]
+        ds = match.decide(own, records, others=[match.Other("bob", bob, True)])
+        self.assertEqual([(d.reason, d.owner) for d in ds], [("shared_album", ""), ("many_to_one", "bob")])
+
+    def test_contested_own_claim_keeps_a_copy_borrowed_from_another_account(self):
+        own, bob = store.connect(), store.connect()
+        self.addCleanup(own.close)
+        self.addCleanup(bob.close)
+        store.add_asset(own, asset(exif={"fileSizeInByte": 100}))
+        early = "2020-09-13T12:26:38.000Z"
+        store.add_asset(bob, asset(id="b1", localDateTime=early, fileCreatedAt=early))
+        records = [rec(**self.FIRST), rec(**{**self.SECOND, "timestamp": T + 1000})]
+        ds = match.decide(own, records, others=[match.Other("bob", bob, True)])
+        self.assertEqual([(d.reason, d.owner) for d in ds], [("many_to_one", "bob"), ("degraded", "")])
+
+    def test_missing_or_differing_field_is_a_wildcard_for_claims(self):
+        kept = {"inSharedAlbum": True}
+        for kw in ({"fileName": None}, {"fileName": ""}, {"timestamp": None}, {"width": None}, {"height": None},
+                   {"width": 3000, "height": 2250}, {"width": 1920, "height": 1080}):
+            self.assertEqual(self.pair({**kept, **kw}, [asset()])[1], ("keep", "many_to_one"), kw)
+
+    def test_wildcard_claims_are_bounded(self):
+        hour = 3_600_000
+        for kw in ({"fileName": None, "timestamp": None}, {"fileName": None, "timestamp": T + hour},
+                   {"width": None, "timestamp": T + hour}, {"timestamp": None, "fileName": "OTHER.JPG"}):
+            self.assertEqual(self.pair({"inSharedAlbum": True, **kw}, [asset()])[1], ("trash", "matched"), kw)
+
+    def test_wildcard_window_follows_the_tolerance(self):
+        for kw in ({"fileName": None}, {"width": None}):
+            first = {"inSharedAlbum": True, "timestamp": T + 3 * 3_600_000, **kw}
+            self.assertEqual(self.pair(first, [asset()], date_tolerance_ms=86_400_000)[1],
+                             ("keep", "many_to_one"), kw)
+
+    def test_nameless_record_claims_by_wall_clock_or_utc(self):
+        for a in (asset(fileCreatedAt="2020-09-13T02:00:00.000Z"), asset(localDateTime="2020-09-13T02:00:00.000Z")):
+            self.assertEqual(self.pair({"fileName": None, "inSharedAlbum": True}, [a],
+                                       second={"timestamp": T})[1], ("keep", "many_to_one"))
+
+    def test_several_smaller_copies_are_all_claimed(self):
+        def at(asset_id, sec):
+            iso = f"2020-09-13T12:26:{sec}Z"
+            return asset(id=asset_id, localDateTime=iso, fileCreatedAt=iso)
+
+        ds = self.pair({"timestamp": T, "width": 8000, "height": 6000}, [at("a1", "38.500"), at("a2", "41.500")],
+                       second={"timestamp": T + 1500})
+        self.assertEqual(ds, [("keep", "degraded"), ("keep", "many_to_one")])
+
+    def test_ambiguous_tolerance_claim_is_not_only_the_nearest(self):
+        later = "2020-09-13T20:26:40.000Z"
+        assets = [asset(), asset(id="a2", localDateTime=later, fileCreatedAt=later)]
+        ds = self.pair({"timestamp": T + 3 * 3_600_000}, assets, second={"timestamp": T + 8 * 3_600_000},
+                       date_tolerance_ms=86_400_000)
+        self.assertEqual(ds, [("keep", "near_miss"), ("keep", "many_to_one")])
+
+    def test_policy_kept_record_claims_in_the_exact_tier(self):
+        digest = "AAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        ds = self.pair({"dedupKey": digest, "fileName": "OTHER.JPG", "inSharedAlbum": True}, [asset()],
+                       exact_checksum=True)
+        self.assertEqual(ds, [("keep", "shared_album"), ("keep", "many_to_one")])
+
+    def test_unaccepted_account_claims_nothing(self):
+        own, bob = store.connect(), store.connect()
+        self.addCleanup(own.close)
+        self.addCleanup(bob.close)
+        for i, sec in (("a1", "38.500"), ("a2", "41.500")):
+            iso = f"2020-09-13T12:26:{sec}Z"
+            store.add_asset(own, asset(id=i, localDateTime=iso, fileCreatedAt=iso))
+        store.add_asset(bob, asset())
+        records = [rec(**{**self.FIRST, "timestamp": T - 1500}), rec(**{**self.SECOND, "timestamp": T + 1500})]
+        ds = match.decide(own, records, others=[match.Other("bob", bob, False)])
+        self.assertEqual([d.decision for d in ds], ["trash", "trash"])
+
+    def test_asset_of_unknown_type_without_google_duration_keep(self):
+        d = one(rec(), [asset(type=None)])
+        self.assertEqual((d.decision, d.reason), ("keep", "duration_mismatch"))
+
+    def test_video_size_is_not_required(self):
+        video = asset(type="VIDEO", duration="0:00:10.00000", exif={"fileSizeInByte": None})
+        self.assertEqual(one(rec(duration=10_000, size=None), [video]).decision, "trash")
+
+    def stamp(self, asset_id, ms, **kw):
+        iso = datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat(timespec="milliseconds")
+        return asset(id=asset_id, localDateTime=iso, fileCreatedAt=iso, **kw)
+
+    def test_nearest_asset_is_claimed_when_the_sort_prefers_another(self):
+        preferred = (dict(livePhotoVideoId="v"), {}), ({}, dict(exif={"fileSizeInByte": 100}))
+        for better, worse in preferred:
+            assets = [self.stamp("a1", T, **worse), self.stamp("a2", T + 1500, **better)]
+            ds = self.pair({"timestamp": T, "inSharedAlbum": True}, assets,
+                           second={"timestamp": T - 1000, "size": 50})
+            self.assertEqual(ds[1], ("keep", "many_to_one"), better or worse)
+
+    def test_every_equally_near_asset_is_claimed(self):
+        small = {"exif": {"fileSizeInByte": 100}}
+        assets = [self.stamp("a1", T, **small), self.stamp("a2", T, **small),
+                  self.stamp("a3", T + 1500)]
+        ds = run([rec(mediaKey="g1", timestamp=T, inSharedAlbum=True),
+                  rec(mediaKey="g2", timestamp=T - 1000, size=50)], [assets[1], assets[0], assets[2]])
+        self.assertEqual(ds[1].reason, "many_to_one")
+        claims = match._match(self.index(assets), rec(), match.Options())[1]
+        self.assertEqual(claims, {"a1", "a2", "a3"})
+
+    def test_tolerance_match_also_claims_the_close_asset_of_other_dims(self):
+        other = {"exif": {"exifImageWidth": 3000, "exifImageHeight": 2250}}
+        first = {"width": 3000, "height": 2250, "inSharedAlbum": True, "timestamp": T}
+        ds = self.pair(first, [asset(), self.stamp("a9", T + 5 * 3_600_000, **other)],
+                       second={"timestamp": T + 1000}, date_tolerance_ms=86_400_000)
+        self.assertEqual(ds[1], ("keep", "many_to_one"))
+
+    def test_nameless_window_includes_its_last_millisecond(self):
+        for offset, expected in ((-2001, "trash"), (-2000, "keep"), (2000, "keep"), (2001, "trash")):
+            first = {"fileName": None, "inSharedAlbum": True, "timestamp": T + offset}
+            self.assertEqual(self.pair(first, [asset()])[1][0], expected, offset)
+
+    def index(self, assets):
+        db = store.connect()
+        self.addCleanup(db.close)
+        for a in assets:
+            store.add_asset(db, a)
+        return db
+
+    def test_doubtful_own_match_borrows_only_on_an_exact_checksum(self):
+        hour = 3_600_000
+        digest = "AAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        ambiguous = [self.stamp("a1", T - 4 * hour), self.stamp("a2", T + 8 * hour)]
+        video = [asset(type="VIDEO", duration="0:00:03.00000", checksum=None)]
+        for own, theirs, reason in ((ambiguous, self.stamp("b1", T - 4 * hour), "near_miss"),
+                                    (video, asset(id="b1"), "duration_mismatch")):
+            own = [{**a, "checksum": None} for a in own]
+            for accepted in (True, False):
+                opts = match.Options(date_tolerance_ms=24 * hour, exact_checksum=True)
+                others = [match.Other("bob", self.index([theirs]), accepted)]
+                d = match.decide(self.index(own), [rec(dedupKey="d1")], opts, others)[0]
+                self.assertEqual((d.decision, d.reason, d.owner), ("keep", reason, ""))
+            d = match.decide(self.index(own), [rec(dedupKey=digest)], opts,
+                             [match.Other("bob", self.index([{**theirs, "checksum": digest}]), True)])[0]
+            self.assertEqual((d.decision, d.tier, d.owner), ("trash", "exact", "bob"))
+
+    def test_video_asset_without_google_duration_keep(self):
+        video = asset(type="VIDEO", duration="0:00:03.00000")
+        d = one(rec(), [video])
+        self.assertEqual((d.decision, d.reason), ("keep", "duration_mismatch"))
+        self.assertEqual(one(rec(isLivePhoto=True), [{**video, "livePhotoVideoId": "v"}]).decision, "trash")
+
+    def test_unknown_size_of_an_original_photo_keep(self):
+        for r, a in ((rec(size=None), asset()), (rec(), asset(exif={"fileSizeInByte": None})),
+                     (rec(size=None, isOriginalQuality=None), asset())):
+            d = one(r, [a])
+            self.assertEqual((d.decision, d.reason), ("keep", "degraded"))
+        self.assertEqual(one(rec(size=None, isOriginalQuality=False), [asset()]).decision, "trash")
+
+    def test_two_assets_within_tolerance_keep(self):
+        early, late = "2020-09-13T08:00:00.000Z", "2020-09-13T20:00:00.000Z"
+        assets = [asset(id="a1", localDateTime=early, fileCreatedAt=early),
+                  asset(id="a2", localDateTime=late, fileCreatedAt=late)]
+        d = one(rec(), assets, date_tolerance_ms=86_400_000)
+        self.assertEqual((d.decision, d.reason), ("keep", "near_miss"))
+        self.assertEqual(one(rec(), assets[:1], date_tolerance_ms=86_400_000).decision, "trash")
 
 
 class InImmich(unittest.TestCase):

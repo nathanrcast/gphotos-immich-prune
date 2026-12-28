@@ -11,8 +11,9 @@ Plan: [`../extension_plan.md`](../extension_plan.md). Process and review: [`../w
 | [GX-02](GX-02-userscript-per-account-state.md) | Userscript: separate saved state per Google account | M | H | PR #6 | DONE |
 | [GX-22](GX-22-trash-log-completeness.md) | Userscript: the trash log never loses an entry | S | H | 02 | DONE |
 | [GX-23](GX-23-plan-owner-check.md) | Userscript: refuse plans without a verified Immich owner | S | H | 01, 22 | DONE |
-| [GX-25](GX-25-userscript-stale-state.md) | Userscript: stale or partial saved state never acts as complete | S | H | 23 | DONE |
+| [GX-25](GX-25-userscript-stale-state.md) | Userscript: stale or partial saved state never acts as complete | S | H | 23 | DONE (PR #16) |
 | [GX-03](GX-03-cli-profiles.md) | CLI profiles and `accept_from` | M | H | 01 | DONE |
+| [GX-24](GX-24-matcher-fail-closed.md) | Matcher: fail closed on unknown and ambiguous matches | S | H | 01, 03 | DONE |
 | [GX-04](GX-04-ci.md) | CI and PR template | S | – | – | DONE |
 | [GX-26](GX-26-empty-and-odd-replies.md) | Probe empty albums and edited photos [HUMAN] | S | H | 25 | TODO |
 | [GX-27](GX-27-relist-finished-scopes.md) | Userscript: list a finished scope again after a week | S | – | 25 | TODO |
@@ -47,7 +48,7 @@ At most three at once. Tickets on one line touch different files.
 
 | Wave | Order |
 |---|---|
-| 0 | 01 + 02 + 04 → 03 + 22 → 23 |
+| 0 | 01 + 02 + 04 → 03 + 22 → 23 → 24 + 25 |
 | 1 | 05 → maintainer's go/no-go |
 | 2 | 06 + 08 + 09 → 07 → 10 |
 | 3 | 11 + 12 → 13 → 14 (maintainer) |
