@@ -18,6 +18,8 @@ Plan: [`../extension_plan.md`](../extension_plan.md). Process and review: [`../w
 | [GX-26](GX-26-empty-and-odd-replies.md) | Probe empty albums and edited photos [HUMAN] | S | H | 25 | TODO |
 | [GX-27](GX-27-relist-finished-scopes.md) | Userscript: list a finished scope again after a week | S | H | 25 | DONE |
 | [GX-28](GX-28-retry-skipped-and-failed.md) | Userscript: let a later plan retry skipped and failed items | S | H | 22, 23 | DONE |
+| [GX-29](GX-29-refresh-listing-fields.md) | Userscript: refresh listing fields on a repeat listing | S | H | 27, 28 | TODO |
+| [GX-30](GX-30-reread-log-before-batch.md) | Userscript: don't send what another tab has trashed | S | H | 22, 28 | TODO |
 | **Wave 1** | **Go/no-go** | | | | |
 | [GX-05](GX-05-skeleton-and-spike.md) | Skeleton and two-account spike [HUMAN] | M | – | 01, 02 | TODO |
 | **Wave 2** | **Core modules** | | | | |
