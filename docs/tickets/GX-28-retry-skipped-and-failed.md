@@ -1,6 +1,6 @@
 # GX-28: Userscript — let a later plan retry skipped and failed items
 
-**Status:** TODO · **Wave:** 0 · **Depends on:** GX-22, GX-23 · **Size:** S · **Risk:** H
+**Status:** DONE (live checks pending maintainer) · **Wave:** 0 · **Depends on:** GX-22, GX-23 · **Size:** S · **Risk:** H
 
 ## Goal
 An item the live re-check skipped, or Google refused, can be trashed from a later plan once the reason is gone.
@@ -23,8 +23,8 @@ Found in review. When a plan loads, every log entry that isn't `unknown` counts 
 - a retried item is re-checked before it is sent
 
 ## Acceptance
-- [ ] The example above ends with the photo in Google Trash.
-- [ ] Each guard, removed on its own, fails a test.
+- [ ] The example above ends with the photo in Google Trash. (pending maintainer)
+- [x] Each guard, removed on its own, fails a test.
 
 ## Do not
 Change the re-check rules, batch size or payloads.
