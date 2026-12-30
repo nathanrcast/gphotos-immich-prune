@@ -1544,6 +1544,15 @@ test('the age of a listing counts from its start, not its end', async () => {
   assert.deepStrictEqual(pagesAsked(app, before), [null, 1]);
 });
 
+test('a listing dated ahead of the clock begins again', async () => {
+  const app = await halfListed();
+  await app.export();
+  app.advance(-DAY);
+  const before = app.tab.sent.length;
+  await app.export();
+  assert.deepStrictEqual(pagesAsked(app, before), [null, 1]);
+});
+
 test('a repeated listing adds new items and keeps missing ones and the file info', async () => {
   const app = await listed('a', 'b');
   library(app, ['a', 'c']);

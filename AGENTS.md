@@ -73,6 +73,7 @@ CLI: `python3 -m gphotos_immich_prune {index,match,missing,albums,report,profile
 - Immich `search/metadata` also returns assets of partners shown in the timeline; filter on `ownerId`.
 - Camera filenames repeat across years; filename alone never matches.
 - Immich `localDateTime` is wall-clock stored as UTC; compare against Google `timestamp + tzOffset`.
+- A listing that Google cuts short looks complete. Items it never showed claim nothing, so a new same-name sibling can match alone; items listed before keep their claim.
 - What `fDcn4b` returns for an item already in Trash has never been observed. Nothing may infer `trashed` from it.
 - The error codes in a rejected reply are assumed to be gRPC status codes (unverified). Any code not listed under Invariants is treated as unclear.
 - `fDcn4b` has no explicit "not in any album" signal; the re-check relies on the export-time shared index plus live album flags.

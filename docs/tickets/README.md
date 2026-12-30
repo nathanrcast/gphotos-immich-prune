@@ -15,7 +15,7 @@ Plan: [`../extension_plan.md`](../extension_plan.md). Process and review: [`../w
 | [GX-03](GX-03-cli-profiles.md) | CLI profiles and `accept_from` | M | H | 01 | DONE |
 | [GX-24](GX-24-matcher-fail-closed.md) | Matcher: fail closed on unknown and ambiguous matches | S | H | 01, 03 | DONE |
 | [GX-04](GX-04-ci.md) | CI and PR template | S | – | – | DONE |
-| [GX-26](GX-26-empty-and-odd-replies.md) | Probe empty albums and edited photos [HUMAN] | S | H | 25 | TODO |
+| [GX-26](GX-26-empty-and-odd-replies.md) | Probe empty albums, edited and trashed photos [HUMAN] | S | H | 25 | TODO |
 | [GX-27](GX-27-relist-finished-scopes.md) | Userscript: list a finished scope again after a week | S | H | 25 | DONE |
 | [GX-28](GX-28-retry-skipped-and-failed.md) | Userscript: let a later plan retry skipped and failed items | S | H | 22, 23 | TODO |
 | **Wave 1** | **Go/no-go** | | | | |
