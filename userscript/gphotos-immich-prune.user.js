@@ -335,11 +335,6 @@
         vals.forEach((v) => o.put(v));
       }),
       clear: (store) => wrap(os(store, 'readwrite').clear()),
-      // Marks a listing finished and drops the records it no longer found, together.
-      listingDone: (k, v, gone) => write(['records', 'meta'], (tx) => {
-        gone.forEach((key) => tx.objectStore('records').delete(key));
-        tx.objectStore('meta').put({ k, v });
-      }),
       metaGet: async (k) => { const r = await s.get('meta', k); return r ? r.v : undefined; },
       metaSet: (k, v) => s.putMany('meta', [{ k, v }]),
       // Another tab may rebuild the shared-album index at any time: these three are atomic.
@@ -543,40 +538,35 @@
   // ---------- library listing (resumable) ----------
   async function runListing(s, scope) {
     const mk = `list:${scope.key}`;
-    const fresh = { pageId: null, ts: scope.hi + 2 * 86400000, done: false, n: 0 };
-    let st = (await s.metaGet(mk)) || fresh;
-    if (st.done) {
-      // no finishedAt: listed by v0.8 or earlier
-      if (nowMs() - st.finishedAt <= LISTING_MAX_AGE_MS) { log(`listing for ${scope.key} already done (${st.n} items)`); return; }
-      log(`listing for ${scope.key} is older than 7 days or of unknown age; listing it again`);
-      // only what the scope held before this listing began can be dropped by it
-      st = { ...fresh, stale: (await s.all('records')).filter((r) => inScope(r, scope)).map((r) => r.mediaKey) };
+    let st = await s.metaGet(mk);
+    // no startedAt: begun by v0.8 or earlier. A listing never removes a record: each one claims its Immich copy.
+    if (!st || !(nowMs() - st.startedAt <= LISTING_MAX_AGE_MS)) {
+      if (st) log(`listing for ${scope.key} is older than 7 days or of unknown age; listing it again`);
+      st = { startedAt: nowMs(), pageId: null, ts: scope.hi + 2 * 86400000, done: false, n: 0 };
     }
+    if (st.done) { log(`listing for ${scope.key} already done (${st.n} items)`); return; }
     const lowTs = scope.lo - 2 * 86400000;
     log(st.n ? `resuming listing at ${new Date(st.ts).toISOString().slice(0, 10)} (${st.n} items so far)` : 'listing library');
     const emptyPages = new Set();
     for (;;) {
       const p = await api.library(st.pageId, st.ts, 500);
-      if (!p.items.length && !p.nextPageId) break;
+      if (!p.items.length && !p.nextPageId) { st.done = true; await s.metaSet(mk, st); break; }
       if (!p.items.length && emptyPages.add(st.pageId).has(p.nextPageId)) throw new Error('Google repeated a page; listing is not advancing');
       const recs = p.items.filter((r) => r.mediaKey && r.timestamp != null && r.timestamp >= lowTs).map((r) => {
         r.infoDone = false; return r;
       });
       const have = new Set((await Promise.all(recs.map((r) => s.get('records', r.mediaKey)))).filter(Boolean).map((r) => r.mediaKey));
       await s.putMany('records', recs.filter((r) => !have.has(r.mediaKey)));
-      const listed = new Set(p.items.map((r) => r.mediaKey));
-      if (st.stale) st.stale = st.stale.filter((k) => !listed.has(k));
       st.n += recs.length;
       st.pageId = p.nextPageId || null;
       st.ts = p.lastTs ? p.lastTs - 1 : st.ts;
       const oldest = p.items.reduce((m, r) => Math.min(m, r.timestamp ?? Infinity), Infinity);
-      if (oldest < lowTs || (!p.nextPageId && !p.lastTs)) break;
+      if (oldest < lowTs || (!p.nextPageId && !p.lastTs)) st.done = true;
       await s.metaSet(mk, st);
       setStatus(`listing: ${st.n} items, now at ${new Date(st.ts).toISOString().slice(0, 10)}`);
+      if (st.done) break;
     }
-    const { stale: gone = [], ...rest } = st;
-    await s.listingDone(mk, { ...rest, done: true, finishedAt: nowMs() }, gone);
-    log(`listing done: ${st.n} items${gone.length ? `; dropped ${gone.length} that Google no longer lists` : ''}`);
+    log(`listing done: ${st.n} items`);
   }
 
   // ---------- filename / size / quality (batch, else per-item) ----------

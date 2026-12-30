@@ -152,10 +152,11 @@ const downloadPlan = (account) => ({
   version: 1, kind: 'download', account, createdMs: Date.now(), downloads: [{ mediaKey: 'k1', size: 1 }],
 });
 
-test('progress saved by v0.4 resumes in the old database', async () => {
+test('progress saved by v0.4 stays in use in the old database', async () => {
   const app = load(aliceProgress());
   await app.export();
-  assert.strictEqual(JSON.parse(app.tab.sent.find((c) => c.rpcid === 'lcxiM').payload)[0], 'page-7');
+  // its listing has no start time, so it begins at the top
+  assert.strictEqual(JSON.parse(app.tab.sent.find((c) => c.rpcid === 'lcxiM').payload)[0], null);
   assert.deepStrictEqual(app.page.downloads[0].data.records.map((r) => r.mediaKey), ['alice-key', 'saved']);
   assert.deepStrictEqual(app.indexedDB.names(), [OLD]);
   assert.strictEqual(app.indexedDB.dump(OLD).version, 1);
@@ -1490,54 +1491,102 @@ test('a listing is repeated after 7 days, not before', async () => {
   assert.match(app.log(), /listing for y2015 is older than 7 days or of unknown age; listing it again/);
 });
 
-test('a listing without a finish time is repeated', async () => {
+const listState = (app) => meta(app, `list:y${YEAR}`);
+const setListState = (app, v) => app.indexedDB.add(nameFor(ALICE), 'meta', { k: `list:y${YEAR}`, v });
+const pagesAsked = (app, from) => app.tab.sent.slice(from).filter((c) => c.rpcid === 'lcxiM').map((c) => JSON.parse(c.payload)[0]);
+// An Export stopped after the first of two pages.
+async function halfListed() {
+  const app = load();
+  library(app, ['a'], ['b']);
+  app.tab.respond = (rpcid) => { if (rpcid === 'lcxiM') app.page.button('Stop').click(); };
+  await app.export();
+  app.tab.respond = null;
+  assert.strictEqual(listState(app).pageId, 1);
+  return app;
+}
+
+test('an unfinished listing resumes within 7 days of its start', async () => {
+  const app = await halfListed();
+  app.advance(7 * DAY - 60000);
+  const before = app.tab.sent.length;
+  await app.export();
+  assert.deepStrictEqual(pagesAsked(app, before), [1]);
+  assert.deepStrictEqual(lastExport(app), ['a', 'b']);
+});
+
+test('an unfinished listing older than 7 days, or without a start time, begins again', async () => {
+  for (const age of [(app) => app.advance(7 * DAY + 60000), (app) => { const { startedAt, ...v08 } = listState(app); setListState(app, v08); }]) {
+    const app = await halfListed();
+    age(app);
+    const before = app.tab.sent.length;
+    await app.export();
+    assert.deepStrictEqual(pagesAsked(app, before), [null, 1]);
+    assert.deepStrictEqual(lastExport(app), ['a', 'b']);
+  }
+});
+
+test('a finished listing without a start time is repeated', async () => {
   const app = await listed('a');
-  const { finishedAt, ...v08 } = meta(app, `list:y${YEAR}`);
-  app.indexedDB.add(nameFor(ALICE), 'meta', { k: `list:y${YEAR}`, v: v08 });
+  const { startedAt, ...v08 } = listState(app);
+  setListState(app, v08);
   library(app, ['a', 'b']);
   await app.export();
   assert.deepStrictEqual(lastExport(app), ['a', 'b']);
 });
 
-test('a repeated listing keeps file info and drops what is no longer listed', async () => {
+test('the age of a listing counts from its start, not its end', async () => {
+  const app = await halfListed();
+  app.advance(6 * DAY);
+  await app.export();
+  assert.strictEqual(listState(app).done, true);
+  app.advance(DAY + 60000);
+  const before = app.tab.sent.length;
+  await app.export();
+  assert.deepStrictEqual(pagesAsked(app, before), [null, 1]);
+});
+
+test('a repeated listing adds new items and keeps missing ones and the file info', async () => {
   const app = await listed('a', 'b');
-  app.indexedDB.add(nameFor(ALICE), 'records', { ...record('elsewhere'), timestamp: Date.UTC(YEAR + 1, 5, 1) });
   library(app, ['a', 'c']);
   app.advance(8 * DAY);
   const before = app.tab.sent.length;
   await app.export();
-  assert.deepStrictEqual(records(app), ['a', 'c', 'elsewhere']);
+  assert.deepStrictEqual(lastExport(app), ['a', 'b', 'c']);
+  assert.deepStrictEqual(app.page.downloads.at(-1).data.records.map((r) => r.fileName), ['a.jpg', 'b.jpg', 'c.jpg']);
   const asked = app.tab.sent.slice(before).filter((c) => c.rpcid === 'EWgK9e').map((c) => JSON.parse(c.payload)[0][0][0].flat());
   assert.deepStrictEqual(asked, [['c']]);
-  assert.match(app.log(), /listing done: 2 items; dropped 1 that Google no longer lists/);
 });
 
-test('an interrupted repeat drops nothing, and drops only its own leftovers when resumed', async () => {
-  const app = await listed('a', 'b', 'gone');
-  library(app, ['a'], ['b']);
-  app.advance(8 * DAY);
-  app.tab.respond = (rpcid) => { if (rpcid === 'lcxiM') app.page.button('Stop').click(); };
-  await app.export();
-  assert.match(app.log(), /stopped/);
-  assert.deepStrictEqual(records(app), ['a', 'b', 'gone']);
-  app.tab.respond = null;
-  // added by another scope's listing meanwhile
-  app.indexedDB.add(nameFor(ALICE), 'records', record('new'));
-  await app.export();
-  assert.deepStrictEqual(records(app), ['a', 'b', 'new']);
-  assert.strictEqual(meta(app, `list:y${YEAR}`).stale, undefined);
-});
+for (const [name, reply] of [
+  ['with an empty page', [[], null, null]],
+  ['with a reply holding nothing', []],
+  ['after its first item', [[['a', [null, 1, 1], TS, 'a-dedup', 0, null, null, [], {}]], null, null]],
+]) {
+  test(`a repeat that ends ${name} leaves every record in the export`, async () => {
+    const app = await listed('a', 'b', 'c');
+    app.tab.raw = (rpcid) => (rpcid === 'lcxiM' ? reply : undefined);
+    app.advance(8 * DAY);
+    await app.export();
+    assert.strictEqual(listState(app).done, true);
+    assert.strictEqual(app.page.downloads.length, 2);
+    assert.deepStrictEqual(lastExport(app), ['a', 'b', 'c']);
+  });
+}
 
-test('a failed last write of a repeat neither drops records nor finishes the listing', async () => {
-  const app = await listed('a', 'gone');
-  library(app, ['a']);
-  app.advance(8 * DAY);
-  app.tab.respond = (rpcid) => { if (rpcid === 'lcxiM') app.indexedDB.failWrites.add('meta'); };
-  const before = meta(app, `list:y${YEAR}`);
+// Two copies of one file name: `match` needs both records to see that they claim one asset.
+test('both same-name siblings are still exported after a truncated repeat', async () => {
+  const app = load();
+  const sibling = (id) => [id, [null, 1, 1], TS, `${id}-dedup`, 0, null, null, [], {}];
+  let ids = ['one', 'two'];
+  app.tab.raw = (rpcid, asked) => {
+    if (rpcid === 'lcxiM') return [ids.map(sibling), null, null];
+    return rpcid === 'EWgK9e' ? [[null, asked[0][0][0].map(([k]) => [k, [null, null, null, 'Trip.jpg']])]] : undefined;
+  };
   await app.export();
-  assert.match(app.log(), /error: QuotaExceededError/);
-  assert.deepStrictEqual(records(app), ['a', 'gone']);
-  assert.deepStrictEqual(meta(app, `list:y${YEAR}`), before);
+  ids = ['one'];
+  app.advance(8 * DAY);
+  await app.export();
+  assert.deepStrictEqual(app.page.downloads[1].data.records.map((r) => [r.mediaKey, r.fileName]), [['one', 'Trip.jpg'], ['two', 'Trip.jpg']]);
 });
 
 // ---------- retrying skipped and failed items ----------
