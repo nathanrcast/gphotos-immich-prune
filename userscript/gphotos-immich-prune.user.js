@@ -539,8 +539,9 @@
   async function runListing(s, scope) {
     const mk = `list:${scope.key}`;
     let st = await s.metaGet(mk);
-    // no startedAt: begun by v0.8 or earlier. A listing never removes a record: each one claims its Immich copy.
-    if (!st || !(nowMs() - st.startedAt <= LISTING_MAX_AGE_MS)) {
+    // NaN: begun by v0.8 or earlier. Negative: the clock was ahead. A listing never removes a record: each one claims its Immich copy.
+    const age = nowMs() - st?.startedAt;
+    if (!(age >= 0 && age <= LISTING_MAX_AGE_MS)) {
       if (st) log(`listing for ${scope.key} is older than 7 days or of unknown age; listing it again`);
       st = { startedAt: nowMs(), pageId: null, ts: scope.hi + 2 * 86400000, done: false, n: 0 };
     }

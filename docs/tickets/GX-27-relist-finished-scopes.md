@@ -13,7 +13,7 @@ Found in review. `runListing` returns early once a scope is done, however old th
 
 ## Tasks
 1. Save when a listing started. If that is more than 7 days ago or unknown, list the scope again from the top, also when the listing is unfinished.
-2. Listing again adds new items, keeps the details already read and never removes a record. Every record is a `many_to_one` claim in `match`, so one dropped by a repeat that ended early, or for an item since trashed, could turn a kept sibling into `trash`; an extra record only adds keeps, and the live re-check guards the items a plan holds.
+2. Listing again adds new items, keeps the details already read and never removes a record. Every record is a `many_to_one` claim in `match`, so one dropped by a repeat that ended early, or for an item since trashed, could turn a kept sibling into `trash`; an extra record only adds keeps. What the live re-check does with an item already in Trash is not known (GX-26).
 3. Log which of the two happened.
 
 ## Guards
