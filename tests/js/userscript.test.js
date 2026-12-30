@@ -152,10 +152,11 @@ const downloadPlan = (account) => ({
   version: 1, kind: 'download', account, createdMs: Date.now(), downloads: [{ mediaKey: 'k1', size: 1 }],
 });
 
-test('progress saved by v0.4 resumes in the old database', async () => {
+test('progress saved by v0.4 stays in use in the old database', async () => {
   const app = load(aliceProgress());
   await app.export();
-  assert.strictEqual(JSON.parse(app.tab.sent.find((c) => c.rpcid === 'lcxiM').payload)[0], 'page-7');
+  // its listing has no start time, so it begins at the top
+  assert.strictEqual(JSON.parse(app.tab.sent.find((c) => c.rpcid === 'lcxiM').payload)[0], null);
   assert.deepStrictEqual(app.page.downloads[0].data.records.map((r) => r.mediaKey), ['alice-key', 'saved']);
   assert.deepStrictEqual(app.indexedDB.names(), [OLD]);
   assert.strictEqual(app.indexedDB.dump(OLD).version, 1);
@@ -1451,4 +1452,147 @@ test('a plan without a numeric creation time is refused', async () => {
 test('a plan dated more than a day ahead is refused', async () => {
   refused(await loadWith((p) => { p.createdMs += DAY + 60000; }), /plan refused: plan is dated in the future/);
   assert.match((await loadWith((p) => { p.createdMs += DAY - 60000; })).log(), /plan loaded/);
+});
+
+// ---------- listing again ----------
+
+// Google lists `pages` of library ids, the last without a continuation.
+const library = (app, ...pages) => {
+  app.tab.raw = (rpcid, asked) => {
+    if (rpcid === 'EWgK9e') return [[null, asked[0][0][0].map(([k]) => [k, [null, null, null, `${k}.jpg`]])]];
+    if (rpcid !== 'lcxiM') return undefined;
+    const n = asked[0] || 0;
+    const items = pages[n].map((id) => [id, [null, 1, 1], TS, `${id}-dedup`, 0, null, null, [], {}]);
+    return n + 1 < pages.length ? [items, n + 1, String(TS)] : [items, null, null];
+  };
+};
+const listings = (app) => calls(app).filter((c) => c === 'lcxiM').length;
+const lastExport = (app) => app.page.downloads.at(-1).data.records.map((r) => r.mediaKey);
+const records = (app) => app.indexedDB.dump(nameFor(ALICE)).stores.records.map((r) => r.mediaKey);
+const listed = async (...ids) => {
+  const app = load();
+  library(app, ids);
+  await app.export();
+  return app;
+};
+
+test('a listing is repeated after 7 days, not before', async () => {
+  const app = await listed('a');
+  library(app, ['b', 'a']);
+  app.advance(7 * DAY - 60000);
+  await app.export();
+  assert.deepStrictEqual([listings(app), lastExport(app)], [1, ['a']]);
+  assert.match(app.log(), /listing for y2015 already done/);
+  assert.doesNotMatch(app.log(), /listing it again/);
+  app.advance(120000);
+  await app.export();
+  assert.deepStrictEqual([listings(app), lastExport(app)], [2, ['a', 'b']]);
+  assert.match(app.log(), /listing for y2015 is older than 7 days or of unknown age; listing it again/);
+});
+
+const listState = (app) => meta(app, `list:y${YEAR}`);
+const setListState = (app, v) => app.indexedDB.add(nameFor(ALICE), 'meta', { k: `list:y${YEAR}`, v });
+const pagesAsked = (app, from) => app.tab.sent.slice(from).filter((c) => c.rpcid === 'lcxiM').map((c) => JSON.parse(c.payload)[0]);
+// An Export stopped after the first of two pages.
+async function halfListed() {
+  const app = load();
+  library(app, ['a'], ['b']);
+  app.tab.respond = (rpcid) => { if (rpcid === 'lcxiM') app.page.button('Stop').click(); };
+  await app.export();
+  app.tab.respond = null;
+  assert.strictEqual(listState(app).pageId, 1);
+  return app;
+}
+
+test('an unfinished listing resumes within 7 days of its start', async () => {
+  const app = await halfListed();
+  app.advance(7 * DAY - 60000);
+  const before = app.tab.sent.length;
+  await app.export();
+  assert.deepStrictEqual(pagesAsked(app, before), [1]);
+  assert.deepStrictEqual(lastExport(app), ['a', 'b']);
+});
+
+test('an unfinished listing older than 7 days, or without a start time, begins again', async () => {
+  for (const age of [(app) => app.advance(7 * DAY + 60000), (app) => { const { startedAt, ...v08 } = listState(app); setListState(app, v08); }]) {
+    const app = await halfListed();
+    age(app);
+    const before = app.tab.sent.length;
+    await app.export();
+    assert.deepStrictEqual(pagesAsked(app, before), [null, 1]);
+    assert.deepStrictEqual(lastExport(app), ['a', 'b']);
+  }
+});
+
+test('a finished listing without a start time is repeated', async () => {
+  const app = await listed('a');
+  const { startedAt, ...v08 } = listState(app);
+  setListState(app, v08);
+  library(app, ['a', 'b']);
+  await app.export();
+  assert.deepStrictEqual(lastExport(app), ['a', 'b']);
+});
+
+test('the age of a listing counts from its start, not its end', async () => {
+  const app = await halfListed();
+  app.advance(6 * DAY);
+  await app.export();
+  assert.strictEqual(listState(app).done, true);
+  app.advance(DAY + 60000);
+  const before = app.tab.sent.length;
+  await app.export();
+  assert.deepStrictEqual(pagesAsked(app, before), [null, 1]);
+});
+
+test('a listing dated ahead of the clock begins again', async () => {
+  const app = await halfListed();
+  await app.export();
+  app.advance(-DAY);
+  const before = app.tab.sent.length;
+  await app.export();
+  assert.deepStrictEqual(pagesAsked(app, before), [null, 1]);
+});
+
+test('a repeated listing adds new items and keeps missing ones and the file info', async () => {
+  const app = await listed('a', 'b');
+  library(app, ['a', 'c']);
+  app.advance(8 * DAY);
+  const before = app.tab.sent.length;
+  await app.export();
+  assert.deepStrictEqual(lastExport(app), ['a', 'b', 'c']);
+  assert.deepStrictEqual(app.page.downloads.at(-1).data.records.map((r) => r.fileName), ['a.jpg', 'b.jpg', 'c.jpg']);
+  const asked = app.tab.sent.slice(before).filter((c) => c.rpcid === 'EWgK9e').map((c) => JSON.parse(c.payload)[0][0][0].flat());
+  assert.deepStrictEqual(asked, [['c']]);
+});
+
+for (const [name, reply] of [
+  ['with an empty page', [[], null, null]],
+  ['with a reply holding nothing', []],
+  ['after its first item', [[['a', [null, 1, 1], TS, 'a-dedup', 0, null, null, [], {}]], null, null]],
+]) {
+  test(`a repeat that ends ${name} leaves every record in the export`, async () => {
+    const app = await listed('a', 'b', 'c');
+    app.tab.raw = (rpcid) => (rpcid === 'lcxiM' ? reply : undefined);
+    app.advance(8 * DAY);
+    await app.export();
+    assert.strictEqual(listState(app).done, true);
+    assert.strictEqual(app.page.downloads.length, 2);
+    assert.deepStrictEqual(lastExport(app), ['a', 'b', 'c']);
+  });
+}
+
+// Two copies of one file name: `match` needs both records to see that they claim one asset.
+test('both same-name siblings are still exported after a truncated repeat', async () => {
+  const app = load();
+  const sibling = (id) => [id, [null, 1, 1], TS, `${id}-dedup`, 0, null, null, [], {}];
+  let ids = ['one', 'two'];
+  app.tab.raw = (rpcid, asked) => {
+    if (rpcid === 'lcxiM') return [ids.map(sibling), null, null];
+    return rpcid === 'EWgK9e' ? [[null, asked[0][0][0].map(([k]) => [k, [null, null, null, 'Trip.jpg']])]] : undefined;
+  };
+  await app.export();
+  ids = ['one'];
+  app.advance(8 * DAY);
+  await app.export();
+  assert.deepStrictEqual(app.page.downloads[1].data.records.map((r) => [r.mediaKey, r.fileName]), [['one', 'Trip.jpg'], ['two', 'Trip.jpg']]);
 });

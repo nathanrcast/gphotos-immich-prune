@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         gphotos-immich-prune
 // @namespace    https://github.com/nathanrcast/gphotos-immich-prune
-// @version      0.8.0
+// @version      0.9.0
 // @description  Export a Google Photos inventory, then move Immich-verified items to Google Trash. Trash from plan is the only action that changes Google; Download from plan only asks Google to build zips.
 // @license      MIT
 // @homepageURL  https://github.com/nathanrcast/gphotos-immich-prune
@@ -21,6 +21,7 @@
 
   const VERSION = 1;
   const PLAN_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
+  const LISTING_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
   const TRASH_BATCH = 25;
   const INFO_BATCH = 100;
   const JITTER_MIN = 350;
@@ -537,7 +538,13 @@
   // ---------- library listing (resumable) ----------
   async function runListing(s, scope) {
     const mk = `list:${scope.key}`;
-    let st = (await s.metaGet(mk)) || { pageId: null, ts: scope.hi + 2 * 86400000, done: false, n: 0 };
+    let st = await s.metaGet(mk);
+    // NaN: begun by v0.8 or earlier. Negative: the clock was ahead. A listing never removes a record: each one claims its Immich copy.
+    const age = nowMs() - st?.startedAt;
+    if (!(age >= 0 && age <= LISTING_MAX_AGE_MS)) {
+      if (st) log(`listing for ${scope.key} is older than 7 days or of unknown age; listing it again`);
+      st = { startedAt: nowMs(), pageId: null, ts: scope.hi + 2 * 86400000, done: false, n: 0 };
+    }
     if (st.done) { log(`listing for ${scope.key} already done (${st.n} items)`); return; }
     const lowTs = scope.lo - 2 * 86400000;
     log(st.n ? `resuming listing at ${new Date(st.ts).toISOString().slice(0, 10)} (${st.n} items so far)` : 'listing library');

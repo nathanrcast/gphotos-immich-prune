@@ -27,6 +27,7 @@ CLI: `python3 -m gphotos_immich_prune {index,match,missing,albums,report,profile
 
 - Default is KEEP. Trash needs a positive match; any unknown (album info, owner, filename, dims, duration) keeps.
 - Shared-album index: membership is exported as unknown unless every source was read in full (every entry has a mediaKey, every album item a dedupKey, every listed shared or linked album a numeric item count reached by distinct items). A link to an album that is not listed has no count, so a short read of it can't be noticed. A failed index, or one without `startedAt` (v0.7), is never reused. Only code 3 or 5 on the first page says a shared link is not an album. State and keys are replaced, and read for the export, in one transaction; a save into an index another tab replaced stops the run.
+- A library listing never removes a record: each one is a `many_to_one` claim.
 - A trash plan's age is checked at load, at Start and before each batch; one typed count confirms one run.
 - `many_to_one` counts claimants, not `trash` rows: every loaded record, in scope or not, claims in the own and each accepted index (`match._claims`), and any contested claim keeps. A new keep rule must not drop a claim, or a sibling becomes `trash`.
 - A matching record claims the asset chosen for it and the nearest one(s), not every asset in the 2 s window: that would keep whole same-name bursts. A record that matches nothing claims every asset its name and time allow.
@@ -72,6 +73,7 @@ CLI: `python3 -m gphotos_immich_prune {index,match,missing,albums,report,profile
 - Immich `search/metadata` also returns assets of partners shown in the timeline; filter on `ownerId`.
 - Camera filenames repeat across years; filename alone never matches.
 - Immich `localDateTime` is wall-clock stored as UTC; compare against Google `timestamp + tzOffset`.
+- A listing that Google cuts short looks complete. Items it never showed claim nothing, so a new same-name sibling can match alone; items listed before keep their claim.
 - What `fDcn4b` returns for an item already in Trash has never been observed. Nothing may infer `trashed` from it.
 - The error codes in a rejected reply are assumed to be gRPC status codes (unverified). Any code not listed under Invariants is treated as unclear.
 - `fDcn4b` has no explicit "not in any album" signal; the re-check relies on the export-time shared index plus live album flags.
