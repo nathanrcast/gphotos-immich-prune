@@ -1,6 +1,6 @@
 # GX-29: Userscript — refresh a known item's listing fields on a repeat listing
 
-**Status:** TODO · **Wave:** 0 · **Depends on:** GX-27, GX-28 · **Size:** S · **Risk:** H
+**Status:** TODO · **Wave:** 0 · **Depends on:** GX-26, GX-27, GX-28 · **Size:** S · **Risk:** H
 
 ## Goal
 An item that changed in Google since it was first listed can be trashed from a later plan.
