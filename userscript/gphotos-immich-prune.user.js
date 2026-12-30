@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         gphotos-immich-prune
 // @namespace    https://github.com/nathanrcast/gphotos-immich-prune
-// @version      0.9.0
+// @version      0.10.0
 // @description  Export a Google Photos inventory, then move Immich-verified items to Google Trash. Trash from plan is the only action that changes Google; Download from plan only asks Google to build zips.
 // @license      MIT
 // @homepageURL  https://github.com/nathanrcast/gphotos-immich-prune
@@ -853,15 +853,23 @@
     if (p.account !== t.account) throw new Error('plan is for a different Google account; refusing');
     plan = p;
     const entries = await s.all('trashlog');
-    const done = new Set(entries.filter((x) => x.status !== 'unknown').map((x) => x.mediaKey));
+    const again = new Map(entries.filter((x) => retryable(x, p)).map((x) => [x.mediaKey, x]));
+    const done = new Set(entries.filter((x) => x.status !== 'unknown' && !again.has(x.mediaKey)).map((x) => x.mediaKey));
+    plan.retry = new Set(again.keys());
     plan.unsure = new Set(entries.filter((x) => x.status === 'unknown').map((x) => x.mediaKey));
-    plan.pending = unknownLast(p.items.filter((i) => !done.has(i.mediaKey)), plan.unsure);
+    plan.pending = inTurn(p.items.filter((i) => !done.has(i.mediaKey)), plan);
     const unknown = plan.pending.filter((i) => plan.unsure.has(i.mediaKey));
     ui.confirm.disabled = false;
     ui.planOwner.textContent = `Immich account of this plan: ${immichAccount(p)}. ${borrowed(p)}`;
     log(ui.planOwner.textContent);
     log(`plan loaded: ${p.items.length} items (${plan.pending.length} not yet processed). First 20 files:`);
     plan.pending.slice(0, 20).forEach((i) => log('  ' + i.fileName));
+    const why = new Map();
+    for (const e of plan.pending.map((i) => again.get(i.mediaKey)).filter(Boolean)) {
+      const k = `${e.status}: ${e.reason || 'no reason recorded'}`;
+      why.set(k, (why.get(k) || 0) + 1);
+    }
+    if (why.size) log(`${[...why.values()].reduce((a, b) => a + b, 0)} item(s) left out before are tried again, after the new ones and with the same re-check. Before: ${[...why].map(([k, n]) => `${k} (${n})`).join('; ')}`);
     if (unknown.length) {
       log(`${unknown.length} item(s) are unknown: an earlier trash call got no clear answer. Look for them in Google Photos \u2192 Trash. They are not done, and each is re-checked before it is sent again:`);
       unknown.forEach((i) => log('  ' + i.fileName));
@@ -885,8 +893,21 @@
     return `${n} item(s) rest on another person's copy${n ? ` (${who})` : ''}.`;
   }
 
-  // Unknown items may never pass again; kept at the end they cannot fill every "first N" pilot.
-  const unknownLast = (items, unsure) => [...items].sort((a, b) => unsure.has(a.mediaKey) - unsure.has(b.mediaKey));
+  // New items first, then retries, then unknown: what may never pass cannot fill every "first N" pilot.
+  function inTurn(items, p) {
+    const turn = (i) => (p.unsure.has(i.mediaKey) ? 2 : p.retry.has(i.mediaKey) ? 1 : 0);
+    return [...items].sort((a, b) => turn(a) - turn(b));
+  }
+
+  // Only a skipped or failed entry older than the plan is tried again; anything unreadable stays done.
+  function retryable(e, p) {
+    if (e.status !== 'skipped' && e.status !== 'failed') return false;
+    const at = Date.parse(e.at);
+    // only the form logEntry writes: Date.parse guesses at others
+    if (!Number.isFinite(at) || new Date(at).toISOString() !== e.at) return false;
+    // planMs is the plan that wrote the entry: its clock may run ahead, so `at` alone would let it retry itself
+    return p.createdMs > at && (e.planMs === undefined || (Number.isFinite(e.planMs) && p.createdMs > e.planMs));
+  }
 
   function trashTarget() {
     const n = parseInt(ui.firstN.value, 10);
@@ -910,7 +931,8 @@
     const status = new Map();
     return {
       status,
-      async save(entries) {
+      async save(list) {
+        const entries = list.map((e) => (e.status === 'skipped' || e.status === 'failed' ? { ...e, planMs: p.createdMs } : e));
         try {
           (await s.logSave(entries)).forEach((e) => status.set(e.mediaKey, e.status));
         } catch (err) {
@@ -1015,7 +1037,7 @@
       }
     } finally {
       book.status.forEach((v, key) => (v === 'unknown' ? p.unsure.add(key) : p.unsure.delete(key)));
-      p.pending = unknownLast(p.pending.filter((x) => (book.status.get(x.mediaKey) || 'unknown') === 'unknown'), p.unsure);
+      p.pending = inTurn(p.pending.filter((x) => (book.status.get(x.mediaKey) || 'unknown') === 'unknown'), p);
       if (count('unknown')) log(`${count('unknown')} item(s) are unknown (they may or may not be in Trash). Look in Google Photos \u2192 Trash; "Download log" lists them.`);
     }
     log(`trash run finished: ${tally()}. Trash is recoverable for 60 days; nothing was emptied.`);

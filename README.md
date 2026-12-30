@@ -6,7 +6,7 @@ Free up Google Photos storage after moving your library to [Immich](https://immi
 
 It also works the other way: it can list everything Google has that Immich doesn't, and have Google build zips of those items so you can backfill Immich before you prune. And it can copy your non-shared Google albums to Immich.
 
-> **Status: alpha (userscript v0.9).** The matcher is tested, and the export, match and trash flow has run against a real library of about 40,000 items. The browser side talks to undocumented Google Photos endpoints, and the zip download is newer and less proven. Album copying is new and has not yet run on a real account. Run **Probe** first, pilot with 10 items (or 1 zip), and keep your Immich backups healthy. Reports from Probe runs are welcome as issues (strip your filenames first).
+> **Status: alpha (userscript v0.10).** The matcher is tested, and the export, match and trash flow has run against a real library of about 40,000 items. The browser side talks to undocumented Google Photos endpoints, and the zip download is newer and less proven. Album copying is new and has not yet run on a real account. Run **Probe** first, pilot with 10 items (or 1 zip), and keep your Immich backups healthy. Reports from Probe runs are welcome as issues (strip your filenames first).
 
 ## Contents
 
@@ -151,7 +151,7 @@ total  1842   1512        12        103            61        154      7.84     0
 4. Check those items in Google Photos → Trash and confirm your shared albums are intact.
 5. Clear the pilot field and run the rest of the plan.
 
-Each batch (at most 25) is re-checked live first; anything now in a shared album, not owned, renamed or with a changed key is skipped. A `trash-log-alice.json` with every trashed key is downloaded (also via **Download log**). A run that stops early downloads nothing, but what it did is saved: use **Download log**. Plans older than 7 days, or made for a different Google account, are refused — re-export and re-match instead. The age is checked again at Start and before each batch, and a plan without a creation time, or dated more than a day ahead, is refused.
+Each batch (at most 25) is re-checked live first; anything now in a shared album, not owned, renamed or with a changed key is skipped. A skipped or failed item is tried again by a plan made after that happened (run `match` again once the reason is gone); loading it says how many are retried and why they were left out. A `trash-log-alice.json` with every trashed key is downloaded (also via **Download log**). A run that stops early downloads nothing, but what it did is saved: use **Download log**. Plans older than 7 days, or made for a different Google account, are refused — re-export and re-match instead. The age is checked again at Start and before each batch, and a plan without a creation time, or dated more than a day ahead, is refused.
 
 ### Several Google accounts in one browser
 
@@ -435,11 +435,11 @@ Each entry has a `status`:
 | `status` | Meaning |
 |---|---|
 | `trashed` | Google confirmed the move. It is never overwritten by another status. |
-| `skipped` | Failed the live re-check, so it was not sent. |
-| `failed` | Google rejected the call for this item with an error code taken to mean nothing was done. |
+| `skipped` | Failed the live re-check, so it was not sent. A later plan tries it again. |
+| `failed` | Google rejected the call for this item with an error code taken to mean nothing was done. A later plan tries it again. |
 | `unknown` | A trash call was sent and no clear answer came back (lost reply, timeout, server error, any other error code, closed tab). **The item may be in Trash.** |
 
-For `unknown` items, look in **Google Photos → Trash** and restore anything you want back. They do not count as done: load the plan again and each one is listed, put after all other items, re-checked and, only if it still passes as a normal library item, sent again. One that does not pass stays `unknown`, even if it is in Trash: the tool does not yet read the Trash to confirm it.
+For `unknown` items, look in **Google Photos → Trash** and restore anything you want back. They do not count as done: load the plan again and each one is listed, put after all other items (new ones first, then retried ones), re-checked and, only if it still passes as a normal library item, sent again. One that does not pass stays `unknown`, even if it is in Trash: the tool does not yet read the Trash to confirm it.
 
 ## Privacy
 

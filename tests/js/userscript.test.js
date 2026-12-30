@@ -762,12 +762,13 @@ test('a reset that cannot be written keeps everything, owner included', async ()
   assert.deepStrictEqual(indexedDB.dump(OLD), before);
 });
 
-test('v0.4 and v0.5 log entries load unchanged and count as done', async () => {
-  const entries = ['trashed', 'skipped', 'failed'].map((status, i) => ({ ...logged(`k${i}`), status, reason: null, at: '2026-12-01T00:00:00.000Z' }));
+test('v0.4 and v0.5 log entries load unchanged and count as done for an earlier plan', async () => {
+  const written = new Date(Date.now() - 3600 * 1000).toISOString();
+  const entries = ['trashed', 'skipped', 'failed'].map((status, i) => ({ ...logged(`k${i}`), status, reason: null, at: written }));
   const indexedDB = fakeIndexedDB();
   seedOld(indexedDB, { account: ALICE, trashlog: entries });
   const app = load(indexedDB);
-  await app.loadPlan(planOf(['k0', 'k1', 'k2']));
+  await app.loadPlan({ ...planOf(['k0', 'k1', 'k2']), createdMs: Date.parse(entries[0].at) - 1 });
   assert.match(app.log(), /3 items \(0 not yet processed\)/);
   await app.press('Download log');
   assert.deepStrictEqual(app.page.downloads[0].data.entries, entries);
@@ -1537,4 +1538,141 @@ test('a failed last write of a repeat neither drops records nor finishes the lis
   assert.match(app.log(), /error: QuotaExceededError/);
   assert.deepStrictEqual(records(app), ['a', 'gone']);
   assert.deepStrictEqual(meta(app, `list:y${YEAR}`), before);
+});
+
+// ---------- retrying skipped and failed items ----------
+
+// A plan made after everything the log holds so far.
+const newerPlan = (app, ids) => {
+  const times = app.indexedDB.dump(nameFor(ALICE)).stores.trashlog.map((e) => Date.parse(e.at) || 0);
+  return { ...planOf(ids, 'B'), createdMs: Math.max(Date.now(), ...times) + 1 };
+};
+const reload = async (app, plan) => {
+  const at = app.log().length;
+  await app.loadPlan(plan);
+  return app.log().slice(at);
+};
+const inShared = { 19: [albumRef(true)] };
+// One run over k1 (skipped: shared album) and k2 (failed).
+async function leftOut() {
+  const app = await readyToTrash(['k1', 'k2']);
+  app.tab.raw = (rpcid, asked) => (rpcid === 'fDcn4b' && asked[0] === 'k1' && app.shared
+    ? [Object.assign([], { 0: 'k1', 2: 'k1.jpg', 11: 'k1-dedup', 19: [albumRef(true)], 27: [1] })] : undefined);
+  app.shared = true;
+  app.tab.reject = (rpcid) => rpcid === 'XwAOJf' && 3;
+  app.first = planOf(['k1', 'k2'], 'A');
+  await app.loadPlan(app.first);
+  await trash(app, 2);
+  assert.deepStrictEqual(logOf(app), [['k1', 'skipped'], ['k2', 'failed']]);
+  app.tab.reject = null;
+  app.shared = false;
+  return app;
+}
+
+test('a later plan trashes what was skipped or failed, and says why it was left out', async () => {
+  const app = await leftOut();
+  const said = await reload(app, newerPlan(app, ['k1', 'k2']));
+  assert.match(said, /2 items \(2 not yet processed\)/);
+  assert.match(said, /2 item\(s\) left out before are tried again[^\n]*Before: skipped: in shared album \(1\); failed: XwAOJf rejected \(3\) \(1\)/);
+  const before = app.tab.sent.length;
+  await trash(app, 2);
+  assert.deepStrictEqual(calls(app).slice(before), ['fDcn4b', 'fDcn4b', 'XwAOJf']);
+  assert.deepStrictEqual(JSON.parse(sends(app).at(-1).payload), [null, 1, ['k1-dedup', 'k2-dedup'], 3]);
+  assert.deepStrictEqual(logOf(app), [['k1', 'trashed'], ['k2', 'trashed']]);
+});
+
+test('a retried item that still fails the re-check is not sent, and that plan leaves it alone', async () => {
+  const app = await leftOut();
+  app.shared = true;
+  const plan = newerPlan(app, ['k1']);
+  await app.loadPlan(plan);
+  const before = sends(app).length;
+  await trash(app, 1);
+  assert.strictEqual(sends(app).length, before);
+  assert.deepStrictEqual([entry(app, 'k1').status, entry(app, 'k1').reason], ['skipped', 'in shared album']);
+  assert.match(await reload(app, plan), /1 items \(0 not yet processed\)/);
+});
+
+test('skipped and failed items are not retried by the plan that left them out', async () => {
+  const app = await leftOut();
+  const said = await reload(app, app.first);
+  assert.match(said, /2 items \(0 not yet processed\)/);
+  assert.doesNotMatch(said, /tried again/);
+  const later = load(app.indexedDB);
+  await later.loadPlan(app.first);
+  assert.match(later.log(), /0 not yet processed/);
+});
+
+test('a plan dated ahead of this clock does not retry what it left out itself', async () => {
+  const app = await readyToTrash(['k1']);
+  const plan = { ...planOf(['k1']), createdMs: Date.now() + 3600 * 1000 };
+  app.tab.ext = inShared;
+  await app.loadPlan(plan);
+  await trash(app, 1);
+  assert.strictEqual(entry(app, 'k1').status, 'skipped');
+  assert.match(await reload(app, plan), /0 not yet processed/);
+  assert.match(await reload(app, { ...plan, createdMs: plan.createdMs - 1 }), /0 not yet processed/);
+  assert.match(await reload(app, { ...plan, createdMs: plan.createdMs + 1 }), /1 not yet processed/);
+});
+
+const seeded = async (row, createdMs) => {
+  const app = await readyToTrash(['k1']);
+  app.indexedDB.add(nameFor(ALICE), 'trashlog', { ...logged('k1'), ...row });
+  await app.loadPlan({ ...planOf(['k1']), createdMs });
+  const n = Number(app.log().match(/\((\d+) not yet processed\)/)[1]);
+  app.page.input('type count to confirm').value = String(n);
+  await app.press('Start trash');
+  return sends(app).length;
+};
+
+test('a trashed item is never sent again, however new the plan', async () => {
+  const at = new Date(Date.now() - DAY).toISOString();
+  assert.strictEqual(await seeded({ status: 'trashed', at }, Date.now()), 0);
+});
+
+test('a skipped or failed entry is retried only by a plan created after it', async () => {
+  const ms = Date.now() - 3600 * 1000;
+  for (const status of ['skipped', 'failed']) {
+    const row = { status, at: new Date(ms).toISOString() };
+    assert.deepStrictEqual([await seeded(row, ms - 1), await seeded(row, ms), await seeded(row, ms + 1)], [0, 0, 1], status);
+  }
+});
+
+test('a log entry that cannot be read stays done', async () => {
+  const at = new Date(Date.now() - DAY).toISOString();
+  for (const time of [undefined, null, '', 'yesterday', '1', '2015', '2015-06-01', 0, Date.now() - DAY, {}]) {
+    assert.strictEqual(await seeded({ status: 'skipped', at: time }, Date.now()), 0, `at ${JSON.stringify(time)}`);
+  }
+  for (const status of [undefined, null, '', 'Skipped', 'done']) {
+    assert.strictEqual(await seeded({ status, at }, Date.now()), 0, `status ${status}`);
+  }
+  for (const planMs of [null, '1', {}, NaN]) {
+    assert.strictEqual(await seeded({ status: 'skipped', at, planMs }, Date.now()), 0, `planMs ${planMs}`);
+  }
+});
+
+test('new items go first, then retries, then unknown, on load and after a run', async () => {
+  const ids = ['unsure', 'retry', 'new1', 'new2'];
+  const app = await readyToTrash(ids);
+  const at = new Date(Date.now() - DAY).toISOString();
+  for (const [id, status] of [['unsure', 'unknown'], ['retry', 'failed']]) app.indexedDB.add(nameFor(ALICE), 'trashlog', { ...logged(id), status, at });
+  await app.loadPlan(planOf(ids));
+  for (let i = 0; i < 4; i++) await pilot(app, 1);
+  assert.deepStrictEqual(sentKeys(app), ['new1', 'new2', 'retry', 'unsure'].map((id) => [`${id}-dedup`]));
+});
+
+test('a retry without a clear answer is logged unknown', async () => {
+  const app = await leftOut();
+  await app.loadPlan(newerPlan(app, ['k2']));
+  loseTrashReplies(app, () => app.page.button('Stop').click());
+  await trash(app, 1);
+  assert.strictEqual(entry(app, 'k2').status, 'unknown');
+});
+
+test('pressing Start again after a run does not retry what it left out', async () => {
+  const app = await leftOut();
+  const before = app.tab.sent.length;
+  await trash(app, 2);
+  assert.match(app.log(), /type 0 in the confirm box/);
+  assert.strictEqual(app.tab.sent.length, before);
 });
