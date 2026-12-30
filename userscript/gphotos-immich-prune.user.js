@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         gphotos-immich-prune
 // @namespace    https://github.com/nathanrcast/gphotos-immich-prune
-// @version      0.8.0
+// @version      0.9.0
 // @description  Export a Google Photos inventory, then move Immich-verified items to Google Trash. Trash from plan is the only action that changes Google; Download from plan only asks Google to build zips.
 // @license      MIT
 // @homepageURL  https://github.com/nathanrcast/gphotos-immich-prune
@@ -21,6 +21,7 @@
 
   const VERSION = 1;
   const PLAN_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
+  const LISTING_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
   const TRASH_BATCH = 25;
   const INFO_BATCH = 100;
   const JITTER_MIN = 350;
@@ -334,6 +335,11 @@
         vals.forEach((v) => o.put(v));
       }),
       clear: (store) => wrap(os(store, 'readwrite').clear()),
+      // Marks a listing finished and drops the records it no longer found, together.
+      listingDone: (k, v, gone) => write(['records', 'meta'], (tx) => {
+        gone.forEach((key) => tx.objectStore('records').delete(key));
+        tx.objectStore('meta').put({ k, v });
+      }),
       metaGet: async (k) => { const r = await s.get('meta', k); return r ? r.v : undefined; },
       metaSet: (k, v) => s.putMany('meta', [{ k, v }]),
       // Another tab may rebuild the shared-album index at any time: these three are atomic.
@@ -537,30 +543,40 @@
   // ---------- library listing (resumable) ----------
   async function runListing(s, scope) {
     const mk = `list:${scope.key}`;
-    let st = (await s.metaGet(mk)) || { pageId: null, ts: scope.hi + 2 * 86400000, done: false, n: 0 };
-    if (st.done) { log(`listing for ${scope.key} already done (${st.n} items)`); return; }
+    const fresh = { pageId: null, ts: scope.hi + 2 * 86400000, done: false, n: 0 };
+    let st = (await s.metaGet(mk)) || fresh;
+    if (st.done) {
+      // no finishedAt: listed by v0.8 or earlier
+      if (nowMs() - st.finishedAt <= LISTING_MAX_AGE_MS) { log(`listing for ${scope.key} already done (${st.n} items)`); return; }
+      log(`listing for ${scope.key} is older than 7 days or of unknown age; listing it again`);
+      // only what the scope held before this listing began can be dropped by it
+      st = { ...fresh, stale: (await s.all('records')).filter((r) => inScope(r, scope)).map((r) => r.mediaKey) };
+    }
     const lowTs = scope.lo - 2 * 86400000;
     log(st.n ? `resuming listing at ${new Date(st.ts).toISOString().slice(0, 10)} (${st.n} items so far)` : 'listing library');
     const emptyPages = new Set();
     for (;;) {
       const p = await api.library(st.pageId, st.ts, 500);
-      if (!p.items.length && !p.nextPageId) { st.done = true; await s.metaSet(mk, st); break; }
+      if (!p.items.length && !p.nextPageId) break;
       if (!p.items.length && emptyPages.add(st.pageId).has(p.nextPageId)) throw new Error('Google repeated a page; listing is not advancing');
       const recs = p.items.filter((r) => r.mediaKey && r.timestamp != null && r.timestamp >= lowTs).map((r) => {
         r.infoDone = false; return r;
       });
       const have = new Set((await Promise.all(recs.map((r) => s.get('records', r.mediaKey)))).filter(Boolean).map((r) => r.mediaKey));
       await s.putMany('records', recs.filter((r) => !have.has(r.mediaKey)));
+      const listed = new Set(p.items.map((r) => r.mediaKey));
+      if (st.stale) st.stale = st.stale.filter((k) => !listed.has(k));
       st.n += recs.length;
       st.pageId = p.nextPageId || null;
       st.ts = p.lastTs ? p.lastTs - 1 : st.ts;
       const oldest = p.items.reduce((m, r) => Math.min(m, r.timestamp ?? Infinity), Infinity);
-      if (oldest < lowTs || (!p.nextPageId && !p.lastTs)) st.done = true;
+      if (oldest < lowTs || (!p.nextPageId && !p.lastTs)) break;
       await s.metaSet(mk, st);
       setStatus(`listing: ${st.n} items, now at ${new Date(st.ts).toISOString().slice(0, 10)}`);
-      if (st.done) break;
     }
-    log(`listing done: ${st.n} items`);
+    const { stale: gone = [], ...rest } = st;
+    await s.listingDone(mk, { ...rest, done: true, finishedAt: nowMs() }, gone);
+    log(`listing done: ${st.n} items${gone.length ? `; dropped ${gone.length} that Google no longer lists` : ''}`);
   }
 
   // ---------- filename / size / quality (batch, else per-item) ----------

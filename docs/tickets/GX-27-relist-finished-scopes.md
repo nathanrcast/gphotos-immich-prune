@@ -1,6 +1,6 @@
 # GX-27: Userscript — list a finished scope again after a week
 
-**Status:** TODO · **Wave:** 0 · **Depends on:** GX-25 · **Size:** S · **Risk:** –
+**Status:** DONE (live checks pending maintainer) · **Wave:** 0 · **Depends on:** GX-25 · **Size:** S · **Risk:** –
 
 ## Goal
 A second Export of the same date range includes photos added since the first.
@@ -21,8 +21,8 @@ Found in review. `runListing` returns early once a scope is done, however old th
 - an interrupted repeat drops nothing
 
 ## Acceptance
-- [ ] A photo added after the first Export appears in one made 8 days later.
-- [ ] Each guard, removed on its own, fails a test.
+- [ ] A photo added after the first Export appears in one made 8 days later. (pending maintainer)
+- [x] Each guard, removed on its own, fails a test.
 
 ## Verify
 The gate.

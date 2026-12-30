@@ -1452,3 +1452,89 @@ test('a plan dated more than a day ahead is refused', async () => {
   refused(await loadWith((p) => { p.createdMs += DAY + 60000; }), /plan refused: plan is dated in the future/);
   assert.match((await loadWith((p) => { p.createdMs += DAY - 60000; })).log(), /plan loaded/);
 });
+
+// ---------- listing again ----------
+
+// Google lists `pages` of library ids, the last without a continuation.
+const library = (app, ...pages) => {
+  app.tab.raw = (rpcid, asked) => {
+    if (rpcid === 'EWgK9e') return [[null, asked[0][0][0].map(([k]) => [k, [null, null, null, `${k}.jpg`]])]];
+    if (rpcid !== 'lcxiM') return undefined;
+    const n = asked[0] || 0;
+    const items = pages[n].map((id) => [id, [null, 1, 1], TS, `${id}-dedup`, 0, null, null, [], {}]);
+    return n + 1 < pages.length ? [items, n + 1, String(TS)] : [items, null, null];
+  };
+};
+const listings = (app) => calls(app).filter((c) => c === 'lcxiM').length;
+const lastExport = (app) => app.page.downloads.at(-1).data.records.map((r) => r.mediaKey);
+const records = (app) => app.indexedDB.dump(nameFor(ALICE)).stores.records.map((r) => r.mediaKey);
+const listed = async (...ids) => {
+  const app = load();
+  library(app, ids);
+  await app.export();
+  return app;
+};
+
+test('a listing is repeated after 7 days, not before', async () => {
+  const app = await listed('a');
+  library(app, ['b', 'a']);
+  app.advance(7 * DAY - 60000);
+  await app.export();
+  assert.deepStrictEqual([listings(app), lastExport(app)], [1, ['a']]);
+  assert.match(app.log(), /listing for y2015 already done/);
+  assert.doesNotMatch(app.log(), /listing it again/);
+  app.advance(120000);
+  await app.export();
+  assert.deepStrictEqual([listings(app), lastExport(app)], [2, ['a', 'b']]);
+  assert.match(app.log(), /listing for y2015 is older than 7 days or of unknown age; listing it again/);
+});
+
+test('a listing without a finish time is repeated', async () => {
+  const app = await listed('a');
+  const { finishedAt, ...v08 } = meta(app, `list:y${YEAR}`);
+  app.indexedDB.add(nameFor(ALICE), 'meta', { k: `list:y${YEAR}`, v: v08 });
+  library(app, ['a', 'b']);
+  await app.export();
+  assert.deepStrictEqual(lastExport(app), ['a', 'b']);
+});
+
+test('a repeated listing keeps file info and drops what is no longer listed', async () => {
+  const app = await listed('a', 'b');
+  app.indexedDB.add(nameFor(ALICE), 'records', { ...record('elsewhere'), timestamp: Date.UTC(YEAR + 1, 5, 1) });
+  library(app, ['a', 'c']);
+  app.advance(8 * DAY);
+  const before = app.tab.sent.length;
+  await app.export();
+  assert.deepStrictEqual(records(app), ['a', 'c', 'elsewhere']);
+  const asked = app.tab.sent.slice(before).filter((c) => c.rpcid === 'EWgK9e').map((c) => JSON.parse(c.payload)[0][0][0].flat());
+  assert.deepStrictEqual(asked, [['c']]);
+  assert.match(app.log(), /listing done: 2 items; dropped 1 that Google no longer lists/);
+});
+
+test('an interrupted repeat drops nothing, and drops only its own leftovers when resumed', async () => {
+  const app = await listed('a', 'b', 'gone');
+  library(app, ['a'], ['b']);
+  app.advance(8 * DAY);
+  app.tab.respond = (rpcid) => { if (rpcid === 'lcxiM') app.page.button('Stop').click(); };
+  await app.export();
+  assert.match(app.log(), /stopped/);
+  assert.deepStrictEqual(records(app), ['a', 'b', 'gone']);
+  app.tab.respond = null;
+  // added by another scope's listing meanwhile
+  app.indexedDB.add(nameFor(ALICE), 'records', record('new'));
+  await app.export();
+  assert.deepStrictEqual(records(app), ['a', 'b', 'new']);
+  assert.strictEqual(meta(app, `list:y${YEAR}`).stale, undefined);
+});
+
+test('a failed last write of a repeat neither drops records nor finishes the listing', async () => {
+  const app = await listed('a', 'gone');
+  library(app, ['a']);
+  app.advance(8 * DAY);
+  app.tab.respond = (rpcid) => { if (rpcid === 'lcxiM') app.indexedDB.failWrites.add('meta'); };
+  const before = meta(app, `list:y${YEAR}`);
+  await app.export();
+  assert.match(app.log(), /error: QuotaExceededError/);
+  assert.deepStrictEqual(records(app), ['a', 'gone']);
+  assert.deepStrictEqual(meta(app, `list:y${YEAR}`), before);
+});
