@@ -21,7 +21,7 @@ Found in review; none can be settled offline.
 - an unrecognised albums or links reply makes membership unknown
 
 ## Acceptance
-- [ ] Each of the four answers is written in AGENTS § Traps with its date.
+- [ ] Each of the four answers is written in `docs/traps.md` with its date.
 - [ ] The guard, removed, fails a test.
 
 ## Do not

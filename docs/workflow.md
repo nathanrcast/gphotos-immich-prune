@@ -25,7 +25,7 @@ One orchestrating session hands tickets to implementer agents and has a separate
 
    Plus the leak grep from `AGENTS.md` § Review focus, which must print nothing.
 5. **PR.** Title `GX-##: <title>`. The body holds the acceptance list with only verified boxes ticked, the gate output, and a list of anything unverified. Live checks stay unticked as "pending maintainer". No attribution trailers.
-6. **Docs in the same PR.** `README.md` if behaviour, setup or permissions changed; `AGENTS.md` for a new invariant or trap; the ticket's status line and the board.
+6. **Docs in the same PR.** `README.md` if behaviour, setup or permissions changed; `AGENTS.md` for a new invariant, `docs/traps.md` for a new trap; the ticket's status line and the board.
 
 ## Review
 
