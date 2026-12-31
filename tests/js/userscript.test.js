@@ -818,6 +818,19 @@ test('the trash log is read again for every batch', async () => {
   assert.match(app.log(), /4 item\(s\) not sent/);
 });
 
+test('a trash log that cannot be read stops the run before the next send', async () => {
+  const app = await readyToTrash(thirty);
+  app.tab.respond = (rpcid) => { if (rpcid === 'XwAOJf') app.indexedDB.faults.failReads.add('trashlog'); };
+  await app.press('Start trash');
+  assert.strictEqual(sends(app).length, 1);
+  assert.strictEqual(calls(app).length, 26);
+  assert.match(app.log(), /error: UnknownError/);
+  app.tab.respond = null;
+  app.indexedDB.faults.failReads.clear();
+  await trash(app, 5);
+  assert.deepStrictEqual(sentKeys(app)[1], thirty.slice(25).map((id) => `${id}-dedup`));
+});
+
 test('an item another tab left unknown is still re-checked and sent', async () => {
   const app = await readyToTrash(['k1']);
   app.indexedDB.add(nameFor(ALICE), 'trashlog', { ...logged('k1'), status: 'unknown' });
