@@ -53,16 +53,21 @@ function transaction(data, scope, mode, faults) {
       if (tx.onerror) tx.onerror();
       return finish(next.rq.error);
     }
+    if (next.read && mode === 'readonly' && faults.failReads.has(next.read)) {
+      next.rq.error = fail('UnknownError', '');
+      if (next.rq.onerror) next.rq.onerror({ preventDefault() {} });
+      return finish(next.rq.error);
+    }
     if (next.write) faults.onWrite(next.write);
     next.rq.result = next.run(rows);
     if (next.rq.onsuccess) next.rq.onsuccess();
     return later(tx.step);
   };
 
-  const request = (run, write) => {
+  const request = (run, write, read) => {
     if (finished) throw fail('TransactionInactiveError');
     const rq = {};
-    requests.push({ rq, run, write });
+    requests.push({ rq, run, write, read });
     return rq;
   };
 
@@ -79,7 +84,7 @@ function transaction(data, scope, mode, faults) {
       written.add(name);
     };
     return {
-      get: (key) => request((r) => structuredClone(r.get(name).get(key))),
+      get: (key) => request((r) => structuredClone(r.get(name).get(key)), undefined, name),
       getAll: () => request((r) => structuredClone([...r.get(name).keys()].sort().map((k) => r.get(name).get(k)))),
       put: (value) => {
         writable();
@@ -115,9 +120,10 @@ function fakeIndexedDB() {
   const dbs = new Map();
   const failWrites = new Set(); // store names
   const failOpen = new Set(); // database names
+  // failReads: store names whose get() fails in a readonly transaction;
   // failRequests: store names whose write requests fail; onWrite(store) runs as one is applied,
   // onTransaction() as one is queued
-  const faults = { failWrites, failRequests: new Set(), onWrite: () => {}, onTransaction: () => {} };
+  const faults = { failWrites, failRequests: new Set(), failReads: new Set(), onWrite: () => {}, onTransaction: () => {} };
 
   return {
     faults,

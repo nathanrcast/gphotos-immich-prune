@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         gphotos-immich-prune
 // @namespace    https://github.com/nathanrcast/gphotos-immich-prune
-// @version      0.10.0
+// @version      0.10.1
 // @description  Export a Google Photos inventory, then move Immich-verified items to Google Trash. Trash from plan is the only action that changes Google; Download from plan only asks Google to build zips.
 // @license      MIT
 // @homepageURL  https://github.com/nathanrcast/gphotos-immich-prune
@@ -1003,6 +1003,7 @@
     const todo = p.pending.slice(0, n);
     log(`trashing ${todo.length} item(s) in batches of up to ${TRASH_BATCH}; items go to Google Trash only`);
     const book = trashBook(s, p);
+    const gone = new Set();
     const count = (status) => [...book.status.values()].filter((v) => v === status).length;
     const tally = () => `trashed ${count('trashed')}, skipped ${count('skipped')}, failed ${count('failed')}, unknown ${count('unknown')}`;
     try {
@@ -1010,7 +1011,13 @@
         checkStop();
         checkPlanAge(p);
         const go = [];
-        for (const it of todo.slice(i, i + TRASH_BATCH)) {
+        const batch = todo.slice(i, i + TRASH_BATCH);
+        // Another tab may have trashed some since the plan was loaded.
+        const logged = await Promise.all(batch.map((it) => s.get('trashlog', it.mediaKey)));
+        const already = batch.filter((it, j) => logged[j]?.status === 'trashed');
+        if (already.length) log(`${already.length} item(s) not sent: the trash log already has them as trashed, e.g. by another tab`);
+        already.forEach((it) => gone.add(it.mediaKey));
+        for (const it of batch.filter((x) => !gone.has(x.mediaKey))) {
           const why = await recheck(it);
           if (why) await book.save([logEntry(it, 'skipped', why)]); else go.push(it);
         }
@@ -1028,7 +1035,7 @@
       }
     } finally {
       book.status.forEach((v, key) => (v === 'unknown' ? p.unsure.add(key) : p.unsure.delete(key)));
-      p.pending = inTurn(p.pending.filter((x) => (book.status.get(x.mediaKey) || 'unknown') === 'unknown'), p);
+      p.pending = inTurn(p.pending.filter((x) => !gone.has(x.mediaKey) && (book.status.get(x.mediaKey) || 'unknown') === 'unknown'), p);
       if (count('unknown')) log(`${count('unknown')} item(s) are unknown (they may or may not be in Trash). Look in Google Photos \u2192 Trash; "Download log" lists them.`);
     }
     log(`trash run finished: ${tally()}. Trash is recoverable for 60 days; nothing was emptied.`);
