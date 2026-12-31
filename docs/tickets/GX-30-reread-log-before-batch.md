@@ -1,6 +1,6 @@
 # GX-30: Userscript — don't send what another tab has trashed
 
-**Status:** TODO · **Wave:** 0 · **Depends on:** GX-22, GX-28 · **Size:** S · **Risk:** H
+**Status:** DONE · **Wave:** 0 · **Depends on:** GX-22, GX-28 · **Size:** S · **Risk:** H
 
 ## Goal
 An item logged `trashed` is not sent again, also by a tab that loaded its plan earlier.
@@ -22,7 +22,7 @@ Another tab can still trash an item between this read and the send of the same b
 - the log is read again for every batch, not only at Start
 
 ## Acceptance
-- [ ] Each guard, removed on its own, fails a test.
+- [x] Each guard, removed on its own, fails a test.
 
 ## Do not
 Change the re-check rules, batch size or payloads.

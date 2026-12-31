@@ -550,6 +550,17 @@ async function twoTabs(ids) {
   b.page.input('type count to confirm').value = String(ids.length);
   return [a, b];
 }
+// Another tab logs `ids` as trashed at this tab's first `at` call, so after the batch has read the log.
+const otherTabTrashes = (app, ids, at, then = () => {}) => {
+  let done = false;
+  app.tab.respond = (rpcid) => {
+    if (rpcid === at && !done) {
+      done = true;
+      for (const id of ids) app.indexedDB.add(nameFor(ALICE), 'trashlog', logged(id));
+    }
+    return then(rpcid);
+  };
+};
 // A reply lost on every send; `then` runs at each one.
 const loseTrashReplies = (app, then = () => {}) => {
   app.tab.respond = (rpcid) => { if (rpcid === 'XwAOJf') { then(); return 'lost'; } };
@@ -676,12 +687,12 @@ test('a call that was clearly not made leaves no unknown entry', async () => {
 });
 
 test('two tabs with the same plan lose no trashed entry', async () => {
-  const [a, b] = await twoTabs(['k1', 'k2']);
-  await a.press('Start trash');
-  b.tab.items = {};
-  await b.press('Start trash');
-  assert.match(b.log(), /trashed 2, skipped 0/);
-  assert.deepStrictEqual(logOf(a), [['k1', 'trashed'], ['k2', 'trashed']]);
+  const app = await readyToTrash(['k1', 'k2']);
+  app.tab.items = {};
+  otherTabTrashes(app, ['k1', 'k2'], 'fDcn4b');
+  await app.press('Start trash');
+  assert.match(app.log(), /trashed 2, skipped 0/);
+  assert.deepStrictEqual(logOf(app), [['k1', 'trashed'], ['k2', 'trashed']]);
 });
 
 test('trashed is final when two tabs write at the same moment', async () => {
@@ -777,12 +788,42 @@ test('v0.4 and v0.5 log entries load unchanged and count as done for an earlier 
 });
 
 test('a second tab sending again never downgrades a trashed entry, even in flight', async () => {
-  const [a, b] = await twoTabs(['k1']);
-  await a.press('Start trash');
+  const app = await readyToTrash(['k1']);
   let during;
-  b.tab.respond = (rpcid) => { if (rpcid === 'XwAOJf') during = logOf(b); };
-  await b.press('Start trash');
+  otherTabTrashes(app, ['k1'], 'fDcn4b', (rpcid) => { if (rpcid === 'XwAOJf') during = logOf(app); });
+  await app.press('Start trash');
   assert.deepStrictEqual(during, [['k1', 'trashed']]);
+  assert.deepStrictEqual(logOf(app), [['k1', 'trashed']]);
+});
+
+test('what another tab trashed after the plan was loaded is not sent again', async () => {
+  const [a, b] = await twoTabs(['k1', 'k2']);
+  a.page.input('first N only (pilot)').value = '1';
+  await trash(a, 1);
+  await b.press('Start trash');
+  assert.deepStrictEqual(sentKeys(b), [['k2-dedup']]);
+  assert.deepStrictEqual(calls(b), ['fDcn4b', 'XwAOJf']);
+  assert.match(b.log(), /1 item\(s\) not sent: the trash log already has them as trashed/);
+  assert.match(b.log(), /trash run finished: trashed 1, skipped 0, failed 0, unknown 0/);
+  await trash(b, 0);
+  assert.strictEqual(sends(b).length, 1);
+  assert.match(b.log(), /trashing 0 item\(s\)/);
+});
+
+test('the trash log is read again for every batch', async () => {
+  const app = await readyToTrash(thirty);
+  otherTabTrashes(app, thirty.slice(25, 29), 'XwAOJf');
+  await app.press('Start trash');
+  assert.deepStrictEqual(sentKeys(app)[1], [`${thirty[29]}-dedup`]);
+  assert.match(app.log(), /4 item\(s\) not sent/);
+});
+
+test('an item another tab left unknown is still re-checked and sent', async () => {
+  const app = await readyToTrash(['k1']);
+  app.indexedDB.add(nameFor(ALICE), 'trashlog', { ...logged('k1'), status: 'unknown' });
+  await app.press('Start trash');
+  assert.deepStrictEqual(calls(app), ['fDcn4b', 'XwAOJf']);
+  assert.deepStrictEqual(logOf(app), [['k1', 'trashed']]);
 });
 
 test('taking back an unsent mark leaves what another tab logged meanwhile', async () => {
