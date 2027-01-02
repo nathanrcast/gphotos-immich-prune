@@ -2,6 +2,8 @@
 
 Trash Google Photos items that Immich provably already has. Browser userscript (export + trash) plus a stdlib-only Python matcher (dry run). Spec: `docs/design.md`. Family/extension plan: `docs/extension_plan.md`; tickets and status: `docs/tickets/README.md`; review process: `docs/workflow.md`.
 
+Lab Immich URL/key and live-library run context live in the gitignored `CLAUDE.local.md` — read it before index/match against the real library.
+
 ## Commands
 
 The gate (run all before every commit):
